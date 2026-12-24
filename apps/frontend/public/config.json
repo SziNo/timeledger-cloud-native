@@ -1,0 +1,4 @@
+{
+  "authority": "http://localhost:8180/realms/timeledger",
+  "clientId": "timeledger-web"
+}

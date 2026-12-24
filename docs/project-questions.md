@@ -7,6 +7,7 @@ wrong, a line "**The trap**" says what it missed. The notes of each phase are in
 ## Contents
 
 1. [Phase 0: the repository](#1-phase-0-the-repository)
+2. [Phase A: the app in apps/](#2-phase-a-the-app-in-apps)
 
 ## 1. Phase 0: the repository
 
@@ -50,5 +51,38 @@ live?
 
 No. CloudFront sends the headers from its response headers policy, which Terraform builds from that file. The change
 goes live with a Terraform apply. The frontend deploy only uploads the files to S3.
+
+</details>
+
+## 2. Phase A: the app in apps/
+
+Notes: "Phase A: the app in `apps/`"
+
+**2.1** Why `git archive` of one commit, and not a copy of the app's folder?
+
+<details><summary>Answer</summary>
+
+`git archive` takes exactly what git tracks at that commit: no build output, no `node_modules`, no local settings,
+and the file modes as git stored them (the scripts stay executable). The commit's id goes into `app-history.md`, so
+every copy can be traced back to the app repository's state.
+
+</details>
+
+**2.2** The template ignores `*.key` and `build/`. Why was it worth checking that no file of the app went missing?
+
+<details><summary>Answer</summary>
+
+`git add` silently skips a new file that matches an ignore rule. An app file named like that would be missing here
+without any error, and its absence would show up only when something needs it. Comparing `git ls-files apps` with
+the app's `git ls-tree` proves that all 234 files are tracked.
+
+</details>
+
+**2.3** Why does `app-lint` not run actionlint and zizmor, when the app repository's `lint` job did?
+
+<details><summary>Answer</summary>
+
+Here `terraform-pr.yml`'s `workflow-lint` already runs both on every workflow, `app-ci.yml` included. Running them
+twice would give two required checks for the same thing and twice the noise on one finding.
 
 </details>

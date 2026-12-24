@@ -1,0 +1,9 @@
+# Settings every test context needs. The JWKS address answers nothing (port 9, "discard"):
+# a test that needs tokens starts its own TestIdentityProvider and overrides these.
+timeledger:
+  auth:
+    issuer: https://idp.example.com/realms/tests
+    jwks:
+      uri: http://127.0.0.1:9/no-keys-here
+    client:
+      id: timeledger-web

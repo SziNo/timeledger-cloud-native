@@ -1,0 +1,16 @@
+{
+  "name": "timeledger-openapi-types",
+  "private": true,
+  "description": "Generates src/app/api/schema.d.ts from apps/api/openapi.json. A package of its own because openapi-typescript needs TypeScript 5, and the app uses TypeScript 6.",
+  "scripts": {
+    "generate": "openapi-typescript ../../../api/openapi.json --output ../../src/app/api/schema.d.ts",
+    "check": "openapi-typescript ../../../api/openapi.json --output .check/schema.d.ts && diff -u ../../src/app/api/schema.d.ts .check/schema.d.ts"
+  },
+  "devDependencies": {
+    "openapi-typescript": "7.13.0",
+    "typescript": "5.9.3"
+  },
+  "engines": {
+    "node": "^24.15.0"
+  }
+}

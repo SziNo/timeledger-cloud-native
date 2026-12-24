@@ -1,0 +1,3 @@
+# The build context of the Keycloak image is this folder: only the Dockerfile is needed.
+*
+!Dockerfile

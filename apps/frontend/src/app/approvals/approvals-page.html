@@ -1,0 +1,95 @@
+<h1>Approvals</h1>
+
+@if (message(); as text) {
+  <p class="message" role="status" data-testid="message">{{ text }}</p>
+}
+
+<div class="layout">
+  <section class="list" aria-label="Weeks waiting for you">
+    @if (pending(); as list) {
+      @if (list.length === 0) {
+        <p class="hint" data-testid="nothing-pending">No week is waiting for you.</p>
+      }
+      @for (item of list; track item.id) {
+        <a
+          class="item"
+          data-testid="pending"
+          [routerLink]="['/approvals', item.id]"
+          [class.selected]="item.id === id()"
+        >
+          <span class="name">{{ item.memberName }}</span>
+          <span class="week">{{ formatWeek(item.weekStart) }}</span>
+          <span class="total">{{ formatMinutes(item.totalMinutes) }}</span>
+        </a>
+      }
+    } @else {
+      <p class="hint">Loading…</p>
+    }
+  </section>
+
+  <section class="sheet" aria-label="The week">
+    @if (sheet(); as s) {
+      <h2>{{ s.memberName }} · {{ formatWeek(s.weekStart) }}</h2>
+      <p class="meta">
+        <span class="status status-{{ s.status }}" data-testid="status">{{ s.status }}</span>
+        @if (s.submittedAt) {
+          <span>Submitted {{ formatInstant(s.submittedAt) }}</span>
+        }
+        @if (s.decidedAt) {
+          <span>Decided {{ formatInstant(s.decidedAt) }} by {{ s.decidedBy }}</span>
+        }
+        <span
+          >Total
+          <strong data-testid="sheet-total">{{ formatMinutes(s.totalMinutes) }}</strong></span
+        >
+      </p>
+      @if (s.comment) {
+        <p class="comment">Comment: {{ s.comment }}</p>
+      }
+
+      <table class="lines">
+        <tbody>
+          @for (day of days(); track day.date) {
+            @for (line of day.lines; track $index; let first = $first) {
+              <tr>
+                <th scope="row">{{ first ? day.label : '' }}</th>
+                <td>{{ line.projectName }}</td>
+                <td class="minutes">{{ formatMinutes(line.minutes) }}</td>
+                <td class="note">{{ line.note }}</td>
+              </tr>
+            }
+          } @empty {
+            <tr>
+              <td class="hint" colspan="4">No time in this week (leave, for example).</td>
+            </tr>
+          }
+        </tbody>
+      </table>
+
+      @if (canDecide()) {
+        <div class="decision">
+          <mat-form-field class="comment-field">
+            <mat-label>Comment</mat-label>
+            <textarea matInput [formControl]="comment" rows="2" maxlength="1000"></textarea>
+            <mat-hint>Needed to reject; the member sees it.</mat-hint>
+            @if (comment.hasError('needed')) {
+              <mat-error>Write why the week is rejected.</mat-error>
+            }
+          </mat-form-field>
+          <div class="actions">
+            <button mat-flat-button type="button" (click)="approve()" [disabled]="busy()">
+              Approve
+            </button>
+            <button mat-stroked-button type="button" (click)="reject()" [disabled]="busy()">
+              Reject
+            </button>
+          </div>
+        </div>
+      } @else if (s.status === 'submitted') {
+        <p class="hint">You cannot decide on this week.</p>
+      }
+    } @else if (!id()) {
+      <p class="hint">Choose a week on the left.</p>
+    }
+  </section>
+</div>

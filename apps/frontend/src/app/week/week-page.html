@@ -1,0 +1,134 @@
+<header class="head">
+  <h1>My week</h1>
+  @if (shownWeek(); as shown) {
+    <nav class="weeks" aria-label="Weeks">
+      <a mat-stroked-button [routerLink]="['/week', previousWeek()]">Previous</a>
+      <span class="range" data-testid="week-range">{{ title() }}</span>
+      @if (isLatestWeek()) {
+        <button mat-stroked-button type="button" disabled>Next</button>
+      } @else {
+        <a mat-stroked-button [routerLink]="['/week', nextWeek()]">Next</a>
+        <a mat-button [routerLink]="['/week']">This week</a>
+      }
+    </nav>
+  }
+</header>
+
+@if (message(); as text) {
+  <p class="message" role="status" data-testid="message">{{ text }}</p>
+}
+
+@if (week(); as w) {
+  <section class="state">
+    <span class="status status-{{ w.status }}" data-testid="status">{{ w.status }}</span>
+    <span
+      >Total <strong data-testid="week-total">{{ formatMinutes(w.totalMinutes) }}</strong></span
+    >
+    @if (settings(); as s) {
+      <span class="hint">Durations are rounded to {{ s.roundingMinutes }} minutes.</span>
+    }
+    <span class="spacer"></span>
+    @if (w.editable) {
+      <button mat-button type="button" (click)="copyPrevious()" [disabled]="busy()">
+        Copy previous week
+      </button>
+    }
+    @if (canSubmit()) {
+      <button mat-flat-button type="button" (click)="submit()" [disabled]="busy()">
+        Submit week
+      </button>
+    }
+    @if (canWithdraw()) {
+      <button mat-stroked-button type="button" (click)="withdraw()" [disabled]="busy()">
+        Withdraw
+      </button>
+    }
+  </section>
+
+  @if (w.comment) {
+    <p class="comment" data-testid="comment">Comment: {{ w.comment }}</p>
+  }
+
+  <table class="days">
+    <tbody>
+      @for (day of days(); track day.date) {
+        <tr [class.today]="day.today" [attr.data-date]="day.date">
+          <th scope="row">
+            {{ day.label }}
+            @if (day.today) {
+              <span class="today-label">today</span>
+            }
+          </th>
+          <td>
+            @for (entry of day.entries; track entry.id) {
+              <div class="entry" data-testid="entry">
+                <span class="project">{{ entry.projectName }}</span>
+                <span class="minutes">{{ formatMinutes(entry.minutes) }}</span>
+                <span class="note">{{ entry.note }}</span>
+                @if (w.editable) {
+                  <button mat-button type="button" (click)="startEditing(entry)">Edit</button>
+                  <button mat-button type="button" (click)="remove(entry)" [disabled]="busy()">
+                    Delete
+                  </button>
+                }
+              </div>
+            }
+            @if (w.editable && openDay() === day.date) {
+              <form class="entry-form" [formGroup]="form" (ngSubmit)="save()" aria-label="Entry">
+                <h2 class="form-title">{{ editing() ? 'Change the entry' : 'New entry' }}</h2>
+                <mat-form-field>
+                  <mat-label>Day</mat-label>
+                  <mat-select formControlName="date">
+                    @for (option of days(); track option.date) {
+                      <mat-option [value]="option.date">{{ option.label }}</mat-option>
+                    }
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field>
+                  <mat-label>Project</mat-label>
+                  <mat-select formControlName="projectId">
+                    @for (project of w.projects; track project.id) {
+                      <mat-option [value]="project.id">{{ project.name }}</mat-option>
+                    }
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field>
+                  <mat-label>Duration</mat-label>
+                  <input
+                    matInput
+                    formControlName="duration"
+                    placeholder="1:30"
+                    autocomplete="off"
+                  />
+                  <mat-hint>1:30, 1.5 or 90m</mat-hint>
+                  @if (form.controls.duration.hasError('duration')) {
+                    <mat-error>Write a duration of one day at most, like 1:30.</mat-error>
+                  }
+                </mat-form-field>
+                <mat-form-field class="note-field">
+                  <mat-label>Note</mat-label>
+                  <input matInput formControlName="note" maxlength="500" autocomplete="off" />
+                </mat-form-field>
+                <div class="actions">
+                  <button mat-flat-button type="submit" [disabled]="busy()">Save</button>
+                  <button mat-button type="button" (click)="cancelEditing()">Cancel</button>
+                </div>
+              </form>
+            } @else if (w.editable && w.projects.length > 0) {
+              <button mat-button type="button" class="add" (click)="startAdding(day.date)">
+                Add
+              </button>
+            }
+          </td>
+          <td class="day-total" data-testid="day-total">{{ formatMinutes(day.minutes) }}</td>
+        </tr>
+      }
+    </tbody>
+  </table>
+
+  @if (w.editable && w.projects.length === 0) {
+    <p class="hint">You are on no open project yet: ask a manager to add you to one.</p>
+  }
+} @else if (!message()) {
+  <p class="hint">Loading…</p>
+}

@@ -1,0 +1,8 @@
+# Line ends: LF everywhere (the app's tests compare generated files byte for byte), except the
+# Maven Wrapper's Windows script, which Windows needs with CRLF. From the app's repository (phase A).
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.ico binary
+*.jar binary
+*.cmd text eol=crlf

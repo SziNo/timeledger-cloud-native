@@ -49,3 +49,31 @@ npm-debug.log*
 # ---------- OS ----------
 .DS_Store
 Thumbs.db
+
+# ---------- The application (apps/api, apps/frontend) ----------
+# Added with the app (phase A): the app repository's own ignores, the ones not covered above.
+# Java and Angular build output
+target/
+out/
+.angular/
+*.log
+# The browser tests' output (traces of failed tests; CI uploads them as an artifact)
+test-results/
+playwright-report/
+# More key and certificate files (the RDS CA bundle exception comes with the manifests, later)
+*.p12
+*.jks
+*.pfx
+id_rsa*
+id_ed25519*
+secrets/
+# IDEs
+.idea/
+*.iml
+.vscode/*
+!.vscode/extensions.json
+.classpath
+.project
+.settings/
+# Claude Code: personal, local settings
+.claude/settings.local.json
