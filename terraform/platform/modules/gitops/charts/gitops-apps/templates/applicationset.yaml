@@ -1,0 +1,64 @@
+# One Argo CD Application per folder of <path> (e.g. k8s/apps/backend -> Application "backend" in namespace backend).
+# The {{` ... `}} parts are NOT Helm: Helm prints them as they are, the ApplicationSet controller fills them in.
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: project-apps
+  namespace: {{ .Release.Namespace }}
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+
+  generators:
+    - git:
+        repoURL: {{ required "repoURL is required" .Values.repoURL | quote }}
+        revision: {{ required "revision is required" .Values.revision | quote }}
+        directories:
+          - path: {{ printf "%s/*" (required "path is required" .Values.path) | quote }}
+
+  template:
+    metadata:
+      name: '{{`{{ .path.basename }}`}}'
+      # Deleting the Application deletes what it deployed (teardown, or a folder removed from git).
+      # The name changed in Argo CD 3: the old resources-finalizer.argoproj.io is now IGNORED (no error, no
+      # cleanup: the Application stays "Deleting" forever, live test 2). Check after an upgrade:
+      #   kubectl -n argocd exec argo-cd-argocd-application-controller-0 -- sh -c \
+      #     "grep -aoE 'resources-finalizer[a-z0-9./-]*' \$(command -v argocd-application-controller) | sort -u"
+      finalizers:
+        - resources-finalizer.argocd.argoproj.io
+    spec:
+      project: project # fixed here, not in git
+      source:
+        repoURL: {{ .Values.repoURL | quote }}
+        targetRevision: {{ .Values.revision | quote }}
+        path: '{{`{{ .path.path }}`}}'
+      destination:
+        server: https://kubernetes.default.svc
+        namespace: '{{`{{ .path.basename }}`}}'
+      syncPolicy:
+        automated:
+          prune: true    # removed from git -> removed from the cluster
+          selfHeal: true # changed by hand -> changed back
+        # A failed sync is tried again, for about 20 minutes: 10 s, 20 s, 40 s, ... then every 3 minutes, 10 times.
+        # Argo CD's own default (5 tries in a few minutes) is too short for a fresh lab: an app's first sync can
+        # wait on something Terraform is still building (Feedback Insights, live test: its ExternalSecret db
+        # failed until RDS was ready, about 10 minutes, and the sync gave up). Automated sync never retries a
+        # failed sync of the same commit on its own: without this, only a new commit or a sync by hand helps.
+        retry:
+          limit: 10
+          backoff:
+            duration: 10s
+            factor: 2
+            maxDuration: 3m
+        syncOptions:
+          - CreateNamespace=true
+        # The namespace Argo CD creates may attach routes to the public Gateway: the permission only;
+        # the app is public only if its folder has an HTTPRoute
+        managedNamespaceMetadata:
+          labels:
+            gateway-access: "true"
+            # Every project namespace enforces the "restricted" pod security standard: no root, no privilege
+            # escalation, no capabilities, a seccomp profile. A pod that asks for more is refused at creation
+            # (the platform's own namespaces are Terraform's, with their own levels).
+            pod-security.kubernetes.io/enforce: restricted
+            pod-security.kubernetes.io/warn: restricted
