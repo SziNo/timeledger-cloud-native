@@ -1,0 +1,80 @@
+<h1>Reports</h1>
+
+<form class="filters" [formGroup]="form" (ngSubmit)="show()" aria-label="Report">
+  <mat-form-field>
+    <mat-label>From</mat-label>
+    <input matInput type="date" formControlName="from" />
+  </mat-form-field>
+  <mat-form-field>
+    <mat-label>To</mat-label>
+    <input matInput type="date" formControlName="to" />
+  </mat-form-field>
+  <mat-form-field>
+    <mat-label>Per</mat-label>
+    <mat-select formControlName="groupBy">
+      <mat-option value="project">Project</mat-option>
+      <mat-option value="member">Person</mat-option>
+      <mat-option value="week">Week</mat-option>
+    </mat-select>
+  </mat-form-field>
+  <fieldset class="states">
+    <legend>Weeks that are</legend>
+    @for (state of states; track state) {
+      <mat-checkbox [formControlName]="state">{{ state }}</mat-checkbox>
+    }
+  </fieldset>
+  <div class="actions">
+    <button mat-flat-button type="submit" [disabled]="busy()">Show</button>
+    <button mat-stroked-button type="button" (click)="download()" [disabled]="busy()">
+      Download CSV
+    </button>
+  </div>
+</form>
+
+@if (message(); as text) {
+  <p class="message" role="status" data-testid="message">{{ text }}</p>
+}
+
+@if (report(); as r) {
+  @if (r.rows.length === 0) {
+    <p class="hint" data-testid="empty">No time was logged in this period.</p>
+  } @else {
+    <app-report-chart [report]="r" [names]="names()" />
+
+    <table class="report" data-testid="report">
+      <thead>
+        <tr>
+          <th scope="col">
+            {{ r.groupBy === 'member' ? 'Person' : r.groupBy === 'week' ? 'Week' : 'Project' }}
+          </th>
+          @for (state of r.states; track state) {
+            <th scope="col" class="number state">{{ state }}</th>
+          }
+          <th scope="col" class="number">Total</th>
+        </tr>
+      </thead>
+      <tbody>
+        @for (row of r.rows; track row.key) {
+          <tr data-testid="row">
+            <th scope="row">{{ names().get(row.key) }}</th>
+            @for (state of r.states; track state) {
+              <td class="number">{{ stateMinutes(row.byState, state) }}</td>
+            }
+            <td class="number">{{ formatMinutes(row.minutes) }}</td>
+          </tr>
+        }
+      </tbody>
+      <tfoot>
+        <tr>
+          <th scope="row">Total</th>
+          @for (state of r.states; track state) {
+            <td class="number" [attr.data-testid]="'total-' + state">
+              {{ stateMinutes(r.total.byState, state) }}
+            </td>
+          }
+          <td class="number" data-testid="total">{{ formatMinutes(r.total.minutes) }}</td>
+        </tr>
+      </tfoot>
+    </table>
+  }
+}

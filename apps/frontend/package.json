@@ -1,0 +1,52 @@
+{
+  "name": "timeledger",
+  "version": "0.0.0",
+  "scripts": {
+    "ng": "ng",
+    "start": "ng serve",
+    "build": "ng build",
+    "watch": "ng build --watch --configuration development",
+    "test": "ng test --watch=false",
+    "lint": "ng lint",
+    "typecheck": "tsc -p tsconfig.app.json --noEmit && tsc -p tsconfig.spec.json --noEmit && tsc -p e2e/tsconfig.json",
+    "e2e": "playwright test",
+    "api:types": "npm run --prefix tools/openapi generate",
+    "api:check": "npm run --prefix tools/openapi check",
+    "test:scripts": "node --test scripts/*.test.mjs",
+    "test:build": "node --test scripts/built-index.check.mjs"
+  },
+  "private": true,
+  "packageManager": "npm@11.19.1",
+  "dependencies": {
+    "@angular/cdk": "22.3.5",
+    "@angular/common": "22.3.4",
+    "@angular/compiler": "22.3.4",
+    "@angular/core": "22.3.4",
+    "@angular/forms": "22.3.4",
+    "@angular/material": "22.3.5",
+    "@angular/platform-browser": "22.3.4",
+    "@angular/router": "22.3.4",
+    "@fontsource/roboto": "5.3.1",
+    "angular-auth-oidc-client": "22.0.4",
+    "rxjs": "7.8.2",
+    "tslib": "2.9.1"
+  },
+  "devDependencies": {
+    "@angular/build": "22.3.2",
+    "@angular/cli": "22.3.2",
+    "@angular/compiler-cli": "22.3.4",
+    "@eslint/js": "10.0.1",
+    "@playwright/test": "1.66.1",
+    "@types/node": "24.19.5",
+    "angular-eslint": "22.9.0",
+    "eslint": "10.17.0",
+    "jsdom": "31.3.0",
+    "prettier": "3.10.3",
+    "typescript": "6.0.3",
+    "typescript-eslint": "8.73.0",
+    "vitest": "5.1.2"
+  },
+  "engines": {
+    "node": "^24.15.0"
+  }
+}

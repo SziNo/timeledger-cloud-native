@@ -1,0 +1,238 @@
+# The application's checks: the backend (unit and integration tests on PostgreSQL 18), the image
+# (with its smoke test and the local stack), the frontend (lint, types, unit tests, the API types'
+# drift, the production build, the security headers) and the browser tests on a fresh database.
+# Copied from the app's own repository (SziNo/timeledger, .github/workflows/ci.yml, commit 0114cbe)
+# with the jobs renamed app-*, so they cannot be mistaken for the platform's jobs (terraform-pr.yml).
+# The job names are required checks of the main ruleset (scripts/github-setup.sh, REQUIRED_CHECKS):
+# renaming one means updating that list too. actionlint and zizmor are not here: terraform-pr.yml's
+# workflow-lint already runs them on every workflow.
+name: app-ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+# No paths filter on purpose: a required check that does not run leaves a pull request waiting for
+# ever (the Feedback Insights lesson). The slowest job takes about five minutes.
+
+# No rights by default; each job asks only for what it needs.
+permissions: {}
+
+concurrency:
+  group: app-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  app-backend:
+    name: app-backend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: apps/api
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The JDK version comes from .sdkmanrc: the same file as on the developer's machine.
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version-file: apps/api/.sdkmanrc
+      # The Maven Wrapper's Maven (~/.m2/wrapper): downloaded once per wrapper version, not per run.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/wrapper
+          key: maven-wrapper-${{ hashFiles('apps/api/.mvn/wrapper/maven-wrapper.properties') }}
+      # The Maven repository (~/.m2/repository), saved by this job only, keyed by pom.xml: the
+      # app-image and app-e2e jobs restore it for their image builds (A9).
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: maven-repo-${{ hashFiles('apps/api/pom.xml') }}
+          restore-keys: maven-repo-
+      - name: Show the Java version
+        run: java -version
+      # Static checks, unit tests, integration tests on PostgreSQL 18 (Testcontainers).
+      # dependency:go-offline first: the image build runs it, so its plugin is in the saved cache.
+      - name: Build and test
+        run: ./mvnw --batch-mode --no-transfer-progress dependency:go-offline verify
+
+  app-image:
+    name: app-image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The Maven Wrapper's Maven (~/.m2/wrapper): downloaded once per wrapper version, not per run.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/wrapper
+          key: maven-wrapper-${{ hashFiles('apps/api/.mvn/wrapper/maven-wrapper.properties') }}
+      # Fills the cache on a miss: mvnw checks the zip's SHA-256 before it unpacks it.
+      - name: Download the Maven Wrapper's Maven
+        working-directory: apps/api
+        run: ./mvnw --batch-mode --version
+      # The Maven repository the app-backend job saved (A9): the image build gets it as a build
+      # context, so it does not download every dependency from Maven Central again. An empty
+      # folder on a miss: the build then downloads what it needs.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: maven-repo-${{ hashFiles('apps/api/pom.xml') }}
+          restore-keys: maven-repo-
+      - name: The Maven repository folder exists
+        run: mkdir -p ~/.m2/repository
+      # linux/amd64: the platform's nodes are amd64. The image is only built and tested here;
+      # pushing it to a registry is the platform repository's job.
+      - name: Build the image
+        env:
+          GIT_COMMIT: ${{ github.sha }}
+        run: >-
+          docker buildx build --platform linux/amd64 --load
+          --build-context "mvnw-dists=$HOME/.m2/wrapper/dists"
+          --build-context "maven-repo=$HOME/.m2/repository"
+          --build-arg "GIT_COMMIT=${GIT_COMMIT::7}"
+          --tag timeledger-api:ci apps/api
+      - name: Smoke test
+        env:
+          GIT_COMMIT: ${{ github.sha }}
+        run: apps/api/scripts/smoke-test.sh timeledger-api:ci "${GIT_COMMIT::7}"
+      # The local stack of apps/compose.yaml with this image: order, sign-in, a restart, an IdP outage.
+      - name: Compose check
+        run: apps/scripts/compose-check.sh timeledger-api:ci
+
+  app-frontend:
+    name: app-frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: apps/frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The Node version comes from .nvmrc: the same file as on the developer's machine.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: apps/frontend/.nvmrc
+      - name: Install
+        run: npm ci && npm ci --prefix tools/openapi
+      - name: Lint
+        run: npm run lint
+      - name: Type check
+        run: npm run typecheck
+      - name: Unit tests
+        run: npm test
+      # The frontend half of the OpenAPI drift check (the backend half is OpenApiDocumentIT): the
+      # committed types must be what apps/api/openapi.json gives.
+      - name: API types up to date
+        run: npm run api:check
+      - name: Production build
+        run: npx ng build
+      # script-src is 'self' only: an inline script in the build must fail here, not in production.
+      - name: The build has no inline script
+        run: npm run test:build
+      # The security headers come from security-headers.json (A8); the browser tests measure them.
+      - name: Security headers
+        run: >-
+          npm run test:scripts
+          && mkdir -p dist/edge
+          && node scripts/security-headers.mjs dist/timeledger/browser dist/edge
+
+  app-e2e:
+    name: app-e2e
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: apps/frontend/.nvmrc
+      # The browser comes in the Playwright image (apps/scripts/e2e.sh), so only the packages here.
+      - name: Install
+        working-directory: apps/frontend
+        run: npm ci
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/wrapper
+          key: maven-wrapper-${{ hashFiles('apps/api/.mvn/wrapper/maven-wrapper.properties') }}
+      - name: Download the Maven Wrapper's Maven
+        working-directory: apps/api
+        run: ./mvnw --batch-mode --version
+      # The Maven repository the app-backend job saved (A9): the image build gets it as a build
+      # context, so it does not download every dependency from Maven Central again. An empty
+      # folder on a miss: the build then downloads what it needs.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: maven-repo-${{ hashFiles('apps/api/pom.xml') }}
+          restore-keys: maven-repo-
+      - name: The Maven repository folder exists
+        run: mkdir -p ~/.m2/repository
+      # The image apps/compose.yaml runs, built here with the cached Maven; compose then finds it.
+      - name: Build the API image
+        run: >-
+          docker buildx build --load
+          --build-context "mvnw-dists=$HOME/.m2/wrapper/dists"
+          --build-context "maven-repo=$HOME/.m2/repository"
+          --tag timeledger-api:local apps/api
+      # On a fresh database, through the web edge with the real security headers; the script
+      # builds the edge, starts and stops the stack (A8).
+      - name: Browser tests
+        run: apps/scripts/e2e.sh
+      # A failed test keeps its Playwright trace (playwright.config.ts: retain-on-failure): the
+      # screenshots, the network and the console of the run, kept for 14 days. The app repository's
+      # last run had one unexplained failure whose trace was lost; here the next one is kept.
+      - name: Keep the traces of failed tests
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-traces
+          path: apps/frontend/test-results/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  app-lint:
+    name: app-lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The whole history, for gitleaks.
+          fetch-depth: 0
+      # Secrets in any commit, not only the last one (the repository is public): the template's
+      # history too, which came with the copy. The image is pinned by digest, as everywhere: v8.30.1.
+      - name: gitleaks
+        run: >-
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/repo:ro"
+          ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+          detect --no-banner --redact --source /repo
+      # The platform repository takes over apps/ alone: nothing there may point outside it (A9).
+      - name: apps/ is self-contained
+        run: python3 -I .github/scripts/check-apps-self-contained.py
+      - name: shellcheck
+        run: shellcheck apps/api/scripts/*.sh apps/scripts/*.sh
+      - name: apps/compose.yaml
+        run: docker compose --file apps/compose.yaml config --quiet
+      # The app and this project's documents. The template's own files are not checked here: they
+      # come from the template unchanged, and the template keeps them in its own style.
+      - name: Prettier (Markdown, YAML, JSON)
+        run: npx --yes prettier@3.10.3 --check apps docs

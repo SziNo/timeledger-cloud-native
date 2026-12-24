@@ -1,0 +1,162 @@
+# Timeledger on one machine: PostgreSQL, Keycloak with the demo realm, the API with the demo data, and the
+# web edge (the production frontend behind nginx, as CloudFront will serve it).
+#
+#   docker compose up --build        then open http://localhost:8000 and sign in with a demo user (password "demo")
+#   docker compose down -v           removes the data too
+#
+# LOCAL ONLY. Every password in this file is a well-known demo value, and every port is bound to 127.0.0.1.
+# Never use this file, these passwords or the demo realm on a server.
+#
+# Order: postgres (healthy) -> db-bootstrap -> migrate -> seed -> api, each step only after the one before
+# finished with exit code 0. Keycloak starts on its own: the API does not wait for it (see the A3 notes).
+# The web edge starts with the API: nginx finds it by name when the first /api/ request comes.
+
+name: timeledger
+
+x-db-login: &db-login
+  TIMELEDGER_DB_HOST: postgres
+  TIMELEDGER_DB_NAME: timeledger
+  TIMELEDGER_DB_SSLMODE: disable # local only: production uses verify-full
+  TIMELEDGER_DB_USER: timeledger_app
+  TIMELEDGER_DB_PASSWORD: app-local-only
+
+x-owner-login: &owner-login
+  TIMELEDGER_DB_OWNER_USER: timeledger_owner
+  TIMELEDGER_DB_OWNER_PASSWORD: owner-local-only
+
+x-hardened: &hardened
+  read_only: true
+  tmpfs:
+    - /tmp
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+
+services:
+  postgres:
+    image: postgres:18.7@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+    environment:
+      POSTGRES_DB: timeledger
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres-local-only
+    ports:
+      - 127.0.0.1:5432:5432
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      # Over TCP: during its first start the image runs a temporary server on the socket only.
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres, -d, timeledger]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # The two roles and the schema (api/db/bootstrap.sql), once: skipped when the owner role exists.
+  db-bootstrap:
+    image: postgres:18.7@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      <<: *owner-login
+      TIMELEDGER_DB_USER: timeledger_app
+      TIMELEDGER_DB_PASSWORD: app-local-only
+      PGHOST: postgres
+      PGUSER: postgres
+      PGPASSWORD: postgres-local-only
+      PGDATABASE: timeledger
+    volumes:
+      - ./api/db/bootstrap.sql:/bootstrap.sql:ro
+    entrypoint:
+      - sh
+      - -c
+      - >-
+        if psql -tAc "select 1 from pg_roles where rolname = '$$TIMELEDGER_DB_OWNER_USER'" | grep -q 1;
+        then echo "bootstrap: already done"; else psql -v ON_ERROR_STOP=1 -f /bootstrap.sql; fi
+
+  migrate:
+    build: api
+    image: timeledger-api:local
+    command: [migrate]
+    <<: *hardened
+    depends_on:
+      db-bootstrap:
+        condition: service_completed_successfully
+    environment:
+      <<: [*db-login, *owner-login]
+
+  seed:
+    image: timeledger-api:local
+    command: [seed-demo, --if-empty]
+    <<: *hardened
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      <<: [*db-login, *owner-login]
+
+  api:
+    image: timeledger-api:local
+    command: [api]
+    <<: *hardened
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+    environment:
+      <<: *db-login
+      # The browser reaches Keycloak at localhost:8180 (that is the issuer in every token); the API
+      # reads the keys inside the compose network.
+      TIMELEDGER_AUTH_ISSUER: http://localhost:8180/realms/timeledger
+      TIMELEDGER_AUTH_JWKS_URI: http://keycloak:8080/realms/timeledger/protocol/openid-connect/certs
+      TIMELEDGER_AUTH_CLIENT_ID: timeledger-web
+    ports:
+      - 127.0.0.1:8080:8080
+      - 127.0.0.1:8081:8081
+    mem_limit: 768m
+    cpus: 0.5
+    stop_grace_period: 30s
+
+  web:
+    image: timeledger-web:local
+    build: frontend
+    <<: *hardened
+    depends_on:
+      - api
+    ports:
+      - 127.0.0.1:8000:8000
+    healthcheck:
+      test: [CMD, wget, --quiet, --spider, http://127.0.0.1:8000/config.json]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    mem_limit: 64m
+    cpus: 0.25
+
+  keycloak:
+    # The image is pinned (tag + digest) in api/dev/keycloak/Dockerfile, the one place that
+    # KeycloakIT reads too.
+    build: api/dev/keycloak
+    image: timeledger-keycloak:local
+    # start-dev: an in-memory database and HTTP. The realm (api/dev/keycloak) is imported at start.
+    command: [start-dev, --import-realm]
+    environment:
+      KC_HOSTNAME: http://localhost:8180
+      KC_HEALTH_ENABLED: "true"
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin-local-only
+    ports:
+      - 127.0.0.1:8180:8080
+    volumes:
+      - ./api/dev/keycloak:/opt/keycloak/data/import:ro
+    healthcheck:
+      # The image has no curl: bash's /dev/tcp asks the management port's readiness check.
+      test:
+        - CMD-SHELL
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.0\r\n\r\n' >&3 && grep -q '"UP"' <&3
+      interval: 5s
+      timeout: 3s
+      retries: 40
+
+volumes:
+  postgres-data:

@@ -67,3 +67,44 @@ code, so that each later phase starts from it:
 | Dependabot                 | the application repository's own `dependabot.yml` is not copied (it is in `.github/`); this repository's covers `apps/` (maven, npm, docker)                                                                                                                                       |
 | updates of the application | `git archive` of `apps/` from the application repository, and `docs/app-history.md` records which commit each copy came from                                                                                                                                                       |
 | where the app's tools live | `apps/compose.yaml` and `apps/scripts/` (not `k8s/`: Argo CD turns every folder of `k8s/apps/` into an Application, so only Kubernetes manifests may go there; not the root `scripts/`: that holds the platform's own scripts, from the template)                                  |
+
+---
+
+## Phase A: the app in `apps/`
+
+### What was done
+
+- **The application was copied** from [timeledger](https://github.com/SziNo/timeledger) at commit `0114cbe` (its
+  last one: the repository is closed), with `git archive` of `apps/`: 234 files, the file modes kept (the scripts and
+  `mvnw` stay executable). Nothing in `apps/` was changed. `docs/app-history.md` records the copy.
+- **`.github/workflows/app-ci.yml`**: the app's CI, its jobs renamed `app-*`: `app-backend`, `app-image`,
+  `app-frontend`, `app-e2e`, `app-lint`. The five are required checks (`scripts/github-setup.sh`, `REQUIRED_CHECKS`),
+  set on GitHub in phase B.
+- **`.github/scripts/check-apps-self-contained.py`**: the app repository's check that nothing under `apps/` points
+  outside it, run by `app-lint`.
+- **`.github/dependabot.yml`**: the app's ecosystems (maven, docker, docker-compose, npm), copied from the app's file,
+  which does not come along with `apps/`.
+- **`.gitignore`, `.gitattributes`, `.prettierignore`, `.editorconfig`**: the app repository's rules that the
+  template did not have.
+
+### Why: the decisions
+
+| Decision                            | Chosen                                                                   | Rejected, and why                                                                                                                                   |
+| ----------------------------------- | ------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| how the app comes over              | `git archive` of `apps/` from one commit                                 | a copy of the folder: it would take untracked files too (builds, `node_modules`); a git submodule: two repositories to keep in step on every change |
+| the job names                       | `app-*`                                                                  | the app's names (`backend`, `lint`): next to the platform's jobs, `lint` would be ambiguous                                                         |
+| actionlint and zizmor in `app-lint` | left out                                                                 | twice: `terraform-pr.yml`'s `workflow-lint` already runs both on every workflow                                                                     |
+| Prettier in `app-lint`              | `apps` and `docs` only                                                   | the whole repository: the template's own files are kept in the template's style, and a few of them would fail; they are the template's business     |
+| the browser tests' traces           | uploaded as an artifact when a test fails (14 days)                      | nothing kept: the app repository's last run had one unexplained failure, and its trace was deleted with the run's folder                            |
+| `.gitattributes`                    | `eol=lf` everywhere, `*.cmd` with CRLF                                   | none (the template has none): the app's tests compare generated files byte for byte, and a CRLF checkout on Windows would break them                |
+| `.gitignore` of the app             | appended under its own heading, only the rules the template's file lacks | the app's file as it is: half of it repeats the template's rules                                                                                    |
+
+### Checked before the pull request
+
+- every one of the app's 234 files is tracked here: the template's ignore rules (`*.key`, `build/`, ...) hide none of
+  them (`git ls-files apps` against the app's `git ls-tree`);
+- `check-apps-self-contained.py`: 0 references outside `apps/`;
+- actionlint (every workflow), shellcheck (the app's scripts), Prettier (`apps`, `docs`, the two changed YAML files).
+
+The jobs themselves (Maven, Testcontainers, the image, the browser tests) run on GitHub's runners in this pull
+request: the same commands as in the app repository, so the first run here is the check that nothing was lost.

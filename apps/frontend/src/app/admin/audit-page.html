@@ -1,0 +1,37 @@
+@if (message(); as text) {
+  <p class="message" role="status" data-testid="message">{{ text }}</p>
+}
+
+@if (entries(); as list) {
+  @if (list.length === 0) {
+    <p class="hint">Nothing has been recorded yet.</p>
+  } @else {
+    <table class="table" data-testid="audit">
+      <thead>
+        <tr>
+          <th scope="col">When</th>
+          <th scope="col">Who</th>
+          <th scope="col">What</th>
+          <th scope="col">Details</th>
+        </tr>
+      </thead>
+      <tbody>
+        @for (entry of list; track entry.id) {
+          <tr data-testid="audit-entry">
+            <td>{{ when(entry) }}</td>
+            <td>{{ entry.actorName ?? 'the system' }}</td>
+            <td>{{ entry.action }}</td>
+            <td class="details">{{ details(entry) }}</td>
+          </tr>
+        }
+      </tbody>
+    </table>
+  }
+  @if (next() !== null) {
+    <button mat-stroked-button type="button" (click)="more()" [disabled]="busy()">
+      Older entries
+    </button>
+  }
+} @else if (!message()) {
+  <p class="hint">Loading…</p>
+}

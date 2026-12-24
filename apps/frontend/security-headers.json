@@ -1,0 +1,22 @@
+{
+  "$comment": "The one place for the security headers of the frontend. The local edge (edge/, apps/compose.yaml) and, in the platform phase, the CloudFront response headers policy are made from it by scripts/security-headers.mjs. {identity-provider} is filled in per environment, from config.json. The policy is the same for every build: the build has no inline script (the script checks it). Why style-src has 'unsafe-inline' (measured): docs/project-notes.md, A8.",
+  "contentSecurityPolicy": {
+    "default-src": ["'self'"],
+    "script-src": ["'self'"],
+    "style-src": ["'self'", "'unsafe-inline'"],
+    "style-src-attr": ["'none'"],
+    "font-src": ["'self'"],
+    "img-src": ["'self'"],
+    "connect-src": ["'self'", "{identity-provider}"],
+    "object-src": ["'none'"],
+    "base-uri": ["'self'"],
+    "form-action": ["'self'"],
+    "frame-ancestors": ["'none'"]
+  },
+  "headers": {
+    "Strict-Transport-Security": "max-age=63072000; includeSubDomains",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "accelerometer=(), camera=(), display-capture=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), midi=(), payment=(), publickey-credentials-get=(), usb=()"
+  }
+}

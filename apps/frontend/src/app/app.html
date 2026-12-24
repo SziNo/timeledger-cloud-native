@@ -1,0 +1,40 @@
+<mat-toolbar color="primary">
+  <span class="brand">Timeledger</span>
+  <span class="spacer"></span>
+  @if (signedIn().isAuthenticated) {
+    <span class="user" data-testid="signed-in">
+      {{ meService.me()?.displayName ?? '…' }}
+      @if (meService.me(); as me) {
+        <span class="tenant">{{ me.tenantName }} · {{ me.role }}</span>
+      }
+    </span>
+    <button mat-button type="button" (click)="signOut()">Sign out</button>
+  }
+</mat-toolbar>
+
+@if (rateLimit.secondsLeft() > 0) {
+  <p class="error" role="alert" data-testid="rate-limit">
+    Your organisation is sending too many requests right now. Please wait
+    {{ rateLimit.secondsLeft() }} seconds, then try again.
+  </p>
+} @else if (meService.error()) {
+  <p class="error" role="alert">The API could not be reached. Try again later.</p>
+}
+
+<mat-sidenav-container class="frame">
+  <mat-sidenav mode="side" opened>
+    <mat-nav-list>
+      <a mat-list-item routerLink="/week" routerLinkActive="active">My week</a>
+      @if (meService.canApprove()) {
+        <a mat-list-item routerLink="/approvals" routerLinkActive="active">Approvals</a>
+      }
+      <a mat-list-item routerLink="/reports" routerLinkActive="active">Reports</a>
+      @if (meService.isAdmin()) {
+        <a mat-list-item routerLink="/admin" routerLinkActive="active">Administration</a>
+      }
+    </mat-nav-list>
+  </mat-sidenav>
+  <mat-sidenav-content class="page">
+    <router-outlet />
+  </mat-sidenav-content>
+</mat-sidenav-container>

@@ -1,0 +1,74 @@
+@if (message(); as text) {
+  <p class="message" role="status" data-testid="message">{{ text }}</p>
+}
+<p class="hint">
+  New members are added with the add-member command; their first sign-in links the account.
+</p>
+
+@if (members(); as list) {
+  <table class="table" data-testid="members">
+    <thead>
+      <tr>
+        <th scope="col">Name</th>
+        <th scope="col">E-mail</th>
+        <th scope="col">Role</th>
+        <th scope="col">Approver</th>
+        <th scope="col">Status</th>
+        <th scope="col"><span class="hint">Actions</span></th>
+      </tr>
+    </thead>
+    <tbody>
+      @for (member of list; track member.id) {
+        <tr data-testid="member" [class.inactive]="!member.active">
+          <td>{{ member.displayName }}{{ isMe(member) ? ' (you)' : '' }}</td>
+          <td>{{ member.email }}</td>
+          <td>{{ member.role }}</td>
+          <td>{{ member.approverId ? names().get(member.approverId) : '—' }}</td>
+          <td>
+            {{ member.active ? 'active' : 'deactivated'
+            }}{{ member.signedIn ? '' : ', never signed in' }}
+          </td>
+          <td>
+            <button mat-button type="button" (click)="edit(member)">Edit</button>
+          </td>
+        </tr>
+        @if (editing()?.id === member.id) {
+          <tr>
+            <td colspan="6">
+              <form class="edit-form" [formGroup]="form" (ngSubmit)="save()" aria-label="Member">
+                <mat-form-field>
+                  <mat-label>Name</mat-label>
+                  <input matInput formControlName="displayName" maxlength="200" />
+                </mat-form-field>
+                <mat-form-field>
+                  <mat-label>Role</mat-label>
+                  <mat-select formControlName="role">
+                    @for (role of roles; track role) {
+                      <mat-option [value]="role">{{ role }}</mat-option>
+                    }
+                  </mat-select>
+                </mat-form-field>
+                <mat-form-field>
+                  <mat-label>Approver</mat-label>
+                  <mat-select formControlName="approverId">
+                    <mat-option [value]="null">Nobody</mat-option>
+                    @for (approver of approvers(); track approver.id) {
+                      <mat-option [value]="approver.id">{{ approver.displayName }}</mat-option>
+                    }
+                  </mat-select>
+                </mat-form-field>
+                <mat-checkbox formControlName="active">Active</mat-checkbox>
+                <div class="actions">
+                  <button mat-flat-button type="submit" [disabled]="busy()">Save</button>
+                  <button mat-button type="button" (click)="cancel()">Cancel</button>
+                </div>
+              </form>
+            </td>
+          </tr>
+        }
+      }
+    </tbody>
+  </table>
+} @else if (!message()) {
+  <p class="hint">Loading…</p>
+}

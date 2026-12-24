@@ -1,0 +1,84 @@
+# Nothing here differs between environments: those settings are environment variables
+# (TIMELEDGER_*), described in apps/api/README.md.
+
+spring:
+  application:
+    name: timeledger-api
+  main:
+    banner-mode: off
+  lifecycle:
+    # Graceful shutdown: requests in flight get up to 25 seconds after SIGTERM.
+    timeout-per-shutdown-phase: 25s
+  web:
+    resources:
+      # No static files from the API: an unknown path is a 404 problem, not the "/**" handler.
+      add-mappings: false
+  jpa:
+    open-in-view: false
+    hibernate:
+      # Hibernate never changes the schema: Flyway owns it, in the "migrate" command only (Spring
+      # Boot's Flyway auto-configuration is not on the class path, so nothing migrates at start).
+      # Written out, also because the default is decided by asking the pool for a connection,
+      # which waited for the connection timeout (3 s) on every start while the database was down.
+      ddl-auto: none
+    properties:
+      hibernate:
+        # Hibernate does not read the database's metadata at start, so the process starts while
+        # the database is down. The database and its version are therefore given here.
+        boot.allow_jdbc_metadata_access: false
+      jakarta.persistence.database-product-name: PostgreSQL
+      jakarta.persistence.database-product-version: "18"
+
+server:
+  port: 8080
+  shutdown: graceful
+  error:
+    include-stacktrace: never
+    include-message: never
+    include-binding-errors: never
+    include-exception: false
+    whitelabel:
+      enabled: false
+
+management:
+  server:
+    # Health and metrics on their own port, never reachable through CloudFront's /api/*.
+    port: 8081
+  endpoints:
+    web:
+      base-path: /
+      exposure:
+        include: health, prometheus
+      path-mapping:
+        prometheus: metrics
+  endpoint:
+    health:
+      show-details: never
+      probes:
+        enabled: true
+      group:
+        liveness:
+          # The process is alive. Never the database: an outage would restart every pod at once.
+          include: livenessState
+          additional-path: "management:/healthz"
+        readiness:
+          include: readinessState, db
+          additional-path: "management:/readyz"
+  metrics:
+    tags:
+      application: timeledger-api
+
+logging:
+  structured:
+    format:
+      console: io.github.szino.timeledger.logging.JsonLogFormatter
+
+# The OpenAPI document (A6a) is made by a test and committed as apps/api/openapi.json; the
+# frontend's types are generated from that file. The running API never serves it.
+springdoc:
+  api-docs:
+    enabled: false
+  writer-with-order-by-keys: true
+  # Only the API: not /error, and not the routes that exist only in tests.
+  paths-to-match: /api/**
+  packages-to-exclude: io.github.szino.timeledger.support

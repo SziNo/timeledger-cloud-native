@@ -44,11 +44,110 @@ updates:
     commit-message:
       prefix: terraform
 
-  # Container images: add this when the project has a Dockerfile (apps/ is empty in the template).
-  # - package-ecosystem: docker
-  #   directories:
-  #     - /apps/<app>
-  #   schedule:
-  #     interval: weekly
-  #   cooldown:
-  #     default-days: 7
+  # ---------- The application (apps/), phase A ----------
+  # Copied from the app's repository (SziNo/timeledger, .github/dependabot.yml): its own file is not
+  # copied with apps/, so this one takes over. GitHub Actions are covered above, once.
+  - package-ecosystem: maven
+    directory: /apps/api
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      maven:
+        patterns: ["*"]
+
+  # The base images in apps/api/Dockerfile: Dependabot updates both the tag and the digest.
+  - package-ecosystem: docker
+    directory: /apps/api
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    ignore:
+      # Java stays on an LTS release. A new major (for example 26, not an LTS) also needs
+      # .sdkmanrc, CI and the measured AOT cache to move: a decision of its own, not an update.
+      - dependency-name: eclipse-temurin
+        update-types: ["version-update:semver-major"]
+    groups:
+      docker:
+        patterns: ["*"]
+
+  # The Keycloak image of the local stack: pinned only in this Dockerfile, which apps/compose.yaml
+  # builds from and KeycloakIT reads, so one update moves both.
+  - package-ecosystem: docker
+    directory: /apps/api/dev/keycloak
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      keycloak:
+        patterns: ["*"]
+
+  # The local web edge (apps/frontend/Dockerfile: Node for the build, nginx to serve it). Node's
+  # major stays with .nvmrc and engines: a new major is a decision of its own, not an update.
+  - package-ecosystem: docker
+    directory: /apps/frontend
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    ignore:
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
+    groups:
+      web-edge:
+        patterns: ["*"]
+
+  # The other images of apps/compose.yaml (PostgreSQL): the one place where PostgreSQL is pinned.
+  # TestDatabase, the smoke test and measure-startup.sh read it from there.
+  - package-ecosystem: docker-compose
+    directory: /apps
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      docker-compose:
+        patterns: ["*"]
+
+  # The frontend (A6a). Angular's packages move together, and a new Angular major (one a year) is
+  # a change of its own with `ng update`, not a version bump.
+  - package-ecosystem: npm
+    directory: /apps/frontend
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    ignore:
+      - dependency-name: "@angular/*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "@angular-devkit/*"
+        update-types: ["version-update:semver-major"]
+    groups:
+      angular:
+        patterns:
+          [
+            "@angular/*",
+            "@angular-devkit/*",
+            "angular-eslint",
+            "angular-auth-oidc-client",
+          ]
+      npm:
+        patterns: ["*"]
+
+  # The generator of the frontend's API types: a package of its own (it needs TypeScript 5).
+  - package-ecosystem: npm
+    directory: /apps/frontend/tools/openapi
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    ignore:
+      # TypeScript 6 is not supported by openapi-typescript 7 yet.
+      - dependency-name: typescript
+        update-types: ["version-update:semver-major"]
+    groups:
+      openapi-types:
+        patterns: ["*"]
