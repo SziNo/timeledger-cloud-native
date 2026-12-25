@@ -381,3 +381,13 @@ goes up; only the last upload deletes the old hashed files. A browser that loads
 its files, and one that still has the old `index.html` keeps working until the very end.
 
 </details>
+
+**8.5** The `helm-charts` check failed twice on schema downloads. Why not just re-run it until it is green?
+
+<details><summary>Answer</summary>
+
+A required check that passes by luck is noise: next time a real failure looks the same, and people learn to click
+"re-run" without reading. The cause was in the job's design (every schema downloaded on every run), so the fix is
+there: a cache between runs, and a retry only for download errors. A real validation error still fails at once.
+
+</details>

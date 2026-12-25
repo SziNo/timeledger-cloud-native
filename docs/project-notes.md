@@ -2439,6 +2439,25 @@ visibility").
 - `bash -n` and `shellcheck` on `github-setup.sh`;
 - not yet: a real run (after this merge: the image and the bot's pull request; the frontend in phase H).
 
+### A CI fix on the way: the schema downloads
+
+The pull request of this phase failed `helm-charts` twice, both times without a change in what it checks: kubeconform
+could not download the Kubernetes and CRD schemas from `raw.githubusercontent.com` ("giving up after 3 attempts"),
+each time other files. GitHub limits the downloads of its runners on busy days, and the job downloaded every schema
+on every run.
+
+- **`.github/scripts/kubeconform-dir.sh`** (new): renders one folder and runs kubeconform with `-cache`, so a schema
+  is downloaded once. A run that fails **only on downloads** waits (30 s, then 60 s) and tries again, up to three
+  times; what came down stays in the cache, so each try needs fewer files. A manifest that does not fit its schema
+  ("is invalid") fails at once, without waiting.
+- **`terraform-pr.yml`:** an `actions/cache` step keeps the schema folder between runs, keyed by the Kubernetes version
+  and the CRD catalog's commit: a later run downloads nothing. Both kubeconform steps call the script.
+
+Rejected: re-running until it passes (it failed twice in a row, and a required check that depends on luck teaches
+nobody anything); committing the schemas into the repository (hundreds of files to update with every Kubernetes
+version). Checked locally: the app folder and the example valid (14 and 3 objects), a broken Service fails at once;
+`actionlint`, `zizmor`, `shellcheck` clean. **For the template:** the same change belongs there (next template round).
+
 ### The code, with its comments
 
 `.github/workflows/deploy-api.yml`
