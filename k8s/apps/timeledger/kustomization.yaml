@@ -70,4 +70,4 @@ configMapGenerator:
 images:
   - name: api
     newName: ghcr.io/szino/timeledger-cloud-native/api
-    newTag: bbe1523cae96c3b170b170628aef13663bab3f0f
+    newTag: 13143128e72ceea3b0fdb489f5ea2c78002cbb16
