@@ -4,8 +4,8 @@ The project's infrastructure on one page: the parts, the network they live in, a
 reasons behind each part are in [project-notes.md](project-notes.md), phase by phase; the platform underneath (the
 cluster, Karpenter, the Gateway, Argo CD) is explained in the template's guides.
 
-**Status:** built up to phase C2 (Terraform written, not applied yet). The parts marked _(E)_, _(F)_ or _(G)_ come
-in that phase; this page is updated with them.
+**Status:** written up to phase E (Terraform and the manifests; nothing applied yet). The parts marked _(F)_ or
+_(G)_ come in that phase; this page is updated with them.
 
 ## The big picture
 
@@ -33,8 +33,8 @@ flowchart TB
     vpco["CloudFront VPC origin<br/>(its network interfaces)"]
     nlb["Internal NLB"]
     subgraph eks["EKS cluster"]
-      envoy["Envoy Gateway<br/>HTTPRoute /api/* (E)"]
-      api["API pods, 2-6<br/>port 8080 (E)"]
+      envoy["Envoy Gateway<br/>HTTPRoute /api/*"]
+      api["API pods, 2-6<br/>port 8080"]
     end
     rds[("RDS PostgreSQL 18<br/>TLS only")]
   end
@@ -70,7 +70,7 @@ flowchart TB
     subgraph eks["EKS cluster, private subnets"]
       argo["Argo CD"]
       eso["External Secrets"]
-      pods["API pods, Jobs (E)"]
+      pods["API pods, Jobs"]
     end
   end
 

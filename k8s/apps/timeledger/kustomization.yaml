@@ -1,0 +1,61 @@
+# Timeledger on the platform: everything of the app that runs in the cluster. Argo CD deploys this folder
+# (the platform's ApplicationSet: k8s/apps/<folder> -> Application and namespace "timeledger").
+# NOT here, on purpose: the namespace (Argo CD creates it), anything cluster-wide (the External Secrets operator and
+# the ClusterSecretStore: terraform/app), and any value that changes per build or holds the account id (the
+# database's address, the user pool: they come from Secrets Manager).
+#
+# The order of a sync (argocd.argoproj.io/sync-wave, lowest first; Argo CD waits until a wave is healthy):
+#   -3  the ServiceAccounts, the ExternalSecrets (-> one Secret per process), the ConfigMaps (RDS CA, bootstrap.sql)
+#   -2  the bootstrap Job (a Sync hook): the two roles and the schema, as the RDS master user
+#   -1  the migrate Job (a Sync hook): Flyway, as the owner role
+#    0  everything else: the API (Deployment, Service, HTTPRoute, HPA, PodDisruptionBudget)
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# On every object, for kubectl get -l. Not on the selectors: a Deployment's selector cannot be changed later.
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: timeledger
+    includeSelectors: false
+resources:
+  - serviceaccounts.yaml
+  - externalsecrets.yaml
+  - bootstrap-job.yaml
+  - migrate-job.yaml
+  - api-deployment.yaml
+  - api-service.yaml
+  - api-httproute.yaml
+  - api-hpa.yaml
+  - api-pdb.yaml
+configMapGenerator:
+  # The RDS certificate authorities of eu-west-1 (public certificates, no secret): every process checks the
+  # database's certificate against them (TIMELEDGER_DB_SSLROOTCERT, PGSSLROOTCERT: verify-full).
+  # Not in the image: the app's image knows nothing about AWS.
+  # Source: https://truststore.pki.rds.amazonaws.com/eu-west-1/eu-west-1-bundle.pem (the same file as in Feedback Insights)
+  # A fixed name (no content hash): the one-off commands (create-tenant, add-member: k8s/jobs, phase H) mount it
+  # too, and they cannot know a hash. A new bundle (rare) then needs a restart: kubectl -n timeledger rollout restart deploy/api.
+  - name: rds-ca
+    files:
+      - rds-ca/eu-west-1-bundle.pem
+    options:
+      disableNameSuffixHash: true
+      annotations:
+        argocd.argoproj.io/sync-wave: "-3"
+  # bootstrap.sql, for the bootstrap Job. A COPY of apps/api/db/bootstrap.sql: Kustomize reads files only inside
+  # this folder (Argo CD keeps its default load restrictor). CI fails if the two differ (app-ci.yml, app-lint).
+  - name: bootstrap-sql
+    files:
+      - bootstrap/bootstrap.sql
+    options:
+      annotations:
+        argocd.argoproj.io/sync-wave: "-3"
+# bootstrap-sql keeps the content hash in its name (the default): a changed script is a new ConfigMap, never an
+# old one that a running Job still reads.
+#
+# The one image of the app: the API and the migration, each with its own command.
+# GHCR, not ECR: an ECR address starts with the account id, and this repository is public.
+# newTag: the commit SHA the image was built from; the deploy workflow writes it here (phase F). Until the first
+# build there is no image: the migrate Job and the pods wait in ImagePullBackOff.
+images:
+  - name: api
+    newName: ghcr.io/szino/timeledger-cloud-native/api
+    newTag: not-built-yet

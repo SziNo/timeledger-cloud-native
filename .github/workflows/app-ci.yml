@@ -228,6 +228,18 @@ jobs:
       # The platform repository takes over apps/ alone: nothing there may point outside it (A9).
       - name: apps/ is self-contained
         run: python3 -I .github/scripts/check-apps-self-contained.py
+      # The two things k8s/apps/timeledger repeats from apps/: Kustomize reads files only inside its folder, and
+      # Dependabot does not read Kubernetes manifests. A change on one side alone fails here.
+      - name: k8s/apps/timeledger matches apps/
+        run: |
+          cmp apps/api/db/bootstrap.sql k8s/apps/timeledger/bootstrap/bootstrap.sql \
+            || { echo "::error::k8s/apps/timeledger/bootstrap/bootstrap.sql differs from apps/api/db/bootstrap.sql: copy it"; exit 1; }
+          compose_pin=$(grep -oE 'postgres:[^[:space:]]+' apps/compose.yaml | sort -u)
+          job_pin=$(grep -oE 'postgres:[^[:space:]]+' k8s/apps/timeledger/bootstrap-job.yaml | sort -u)
+          echo "compose: $compose_pin"
+          echo "job:     $job_pin"
+          [ "$compose_pin" = "$job_pin" ] \
+            || { echo "::error::the PostgreSQL image in bootstrap-job.yaml differs from apps/compose.yaml: move them together"; exit 1; }
       - name: shellcheck
         run: shellcheck apps/api/scripts/*.sh apps/scripts/*.sh
       - name: apps/compose.yaml
