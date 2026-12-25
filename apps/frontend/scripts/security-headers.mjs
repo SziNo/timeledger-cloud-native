@@ -9,7 +9,7 @@
 // - {identity-provider}: the origin of the OIDC issuer in the build's config.json (the discovery
 //   and token calls go there). config.json is per environment, so the policy follows it.
 //
-// It writes <out dir>/headers.json (name -> value, for the CloudFront response headers policy)
+// It writes <out dir>/headers.json (name -> value: what the browser gets, for checking)
 // and <out dir>/security-headers.conf (nginx, for the local edge). It stops on anything it does
 // not understand rather than write a weaker policy.
 import { readFileSync, writeFileSync } from 'node:fs';

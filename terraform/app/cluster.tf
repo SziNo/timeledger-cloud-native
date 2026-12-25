@@ -18,3 +18,8 @@ locals {
   # security group, so the database allows PostgreSQL's port 5432 from this group only (database.tf).
   cluster_security_group_id = data.aws_eks_cluster.this.vpc_config[0].cluster_security_group_id
 }
+
+# The VPC itself: its address range is the API's TIMELEDGER_TRUSTED_PROXIES (secrets.tf).
+data "aws_vpc" "this" {
+  id = local.vpc_id
+}
