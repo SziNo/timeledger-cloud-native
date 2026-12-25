@@ -10,6 +10,8 @@ wrong, a line "**The trap**" says what it missed. The notes of each phase are in
 2. [Phase A: the app in apps/](#2-phase-a-the-app-in-apps)
 3. [Phase B: the settings](#3-phase-b-the-settings)
 
+4. [Phase C1: the database and its secrets](#4-phase-c1-the-database-and-its-secrets)
+
 ## 1. Phase 0: the repository
 
 Notes: "Phase 0: the repository"
@@ -119,5 +121,53 @@ change was checked only with `terraform validate` so far; this project's apply i
 It counts only the platform (and two app nodes). Phase C adds RDS, Cognito, CloudFront, S3 and Secrets Manager, and a
 build pulls the images through the NAT once. The live test's real number comes from the bill afterwards, as in the
 earlier projects (Feedback Insights: 1.59 USD).
+
+</details>
+
+## 4. Phase C1: the database and its secrets
+
+Notes: "Phase C1: the database and its secrets"
+
+**4.1** The app repository's tests ran `bootstrap.sql` hundreds of times without an error. Why would it still have
+failed on RDS?
+
+<details><summary>Answer</summary>
+
+The tests run it as the container's superuser; on RDS the master user only has `CREATEROLE`. Since PostgreSQL 16 such
+a user gets `ADMIN` but not `SET` on the roles it creates, and `CREATE SCHEMA ... AUTHORIZATION` needs `SET`. A
+non-superuser also may not name `NOSUPERUSER` and the like in `ALTER ROLE`. A test environment that is more powerful
+than production hides exactly this kind of error.
+
+**The trap:** "the tests are green, so it works". Green tests prove what they run, as whom they run it.
+
+</details>
+
+**4.2** Why must `bootstrap.sql` be safe to run again here, when the app repository ran it once per database?
+
+<details><summary>Answer</summary>
+
+Here a Job runs it before every Argo CD sync: on a running database the roles already exist, and a `CREATE ROLE`
+would fail the sync. Running it every time also has a use: it sets the passwords from the secrets again, so a
+rotation (a new `db_password_version`) takes effect on the next sync.
+
+</details>
+
+**4.3** Why four secrets, and not one with every value?
+
+<details><summary>Answer</summary>
+
+Each process gets only its own: the API the app role's password, the migrate Job the owner's, the bootstrap Job the
+master's. With one secret the API would hold the master password too, and a hole in the API would give away the
+whole database, row-level security included.
+
+</details>
+
+**4.4** `db_engine_version = "18"`, not `"18.7"`. Why only the major version?
+
+<details><summary>Answer</summary>
+
+`auto_minor_version_upgrade` lets AWS move the database to 18.8 in a maintenance window. With `"18.7"` in the code,
+every later plan would want to go back, or fail: a downgrade is not possible. With `"18"`, Terraform accepts any
+18.x, and `engine_version_actual` shows which one runs.
 
 </details>

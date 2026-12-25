@@ -1,0 +1,26 @@
+# Copy to terraform.tfvars (git-ignored) and set your own values:
+#   cp terraform.tfvars.example terraform.tfvars
+# project_name, owner and region: the same as in terraform/infra/ and terraform/platform/
+project_name = "my-project"
+owner        = "my-name"
+region       = "eu-west-1"
+# terraform/infra/: terraform output -raw cluster_name (the same as in terraform/platform/)
+cluster_name = "my-project-eks"
+
+# ---------- The database (RDS PostgreSQL) ----------
+# The versions RDS offers: aws rds describe-db-engine-versions --engine postgres --query "DBEngineVersions[].EngineVersion"
+db_instance_class       = "db.t4g.micro"
+db_engine_version       = "18" # the major version: the same as postgres:18.x in apps/compose.yaml
+db_allocated_storage_gb = 20
+# Connections per API pod. At most 6 pods (the HPA's ceiling): 6 x 5 + the migrate Job + an administrator = 32,
+# well under db.t4g.micro's max_connections (about 80 with 1 GiB of memory).
+db_pool_size = 5
+
+# ---------- The secrets ----------
+# Raise by one to generate new database passwords (a rotation by hand); 1 for the first build.
+db_password_version = 1
+
+# ---------- External Secrets ----------
+# The newest version (it must serve the external-secrets.io/v1 API: chart 0.17 or newer):
+#   helm repo add external-secrets https://charts.external-secrets.io && helm search repo external-secrets/external-secrets
+external_secrets_chart_version = "3.0.0"
