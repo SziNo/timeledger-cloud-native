@@ -8,6 +8,7 @@ wrong, a line "**The trap**" says what it missed. The notes of each phase are in
 
 1. [Phase 0: the repository](#1-phase-0-the-repository)
 2. [Phase A: the app in apps/](#2-phase-a-the-app-in-apps)
+3. [Phase B: the settings](#3-phase-b-the-settings)
 
 ## 1. Phase 0: the repository
 
@@ -84,5 +85,39 @@ the app's `git ls-tree` proves that all 234 files are tracked.
 
 Here `terraform-pr.yml`'s `workflow-lint` already runs both on every workflow, `app-ci.yml` included. Running them
 twice would give two required checks for the same thing and twice the noise on one finding.
+
+</details>
+
+## 3. Phase B: the settings
+
+Notes: "Phase B: the settings (tfvars), the repository settings, the cost"
+
+**3.1** The tfvars hold the account id and the allowed IP address, which must not be in the public repository. How
+does `git status` prove that they are not on their way there?
+
+<details><summary>Answer</summary>
+
+`git status --short` printed nothing after the four files were written: `.gitignore` excludes `*.tfvars` (only the
+`*.tfvars.example` files are tracked), so git does not even offer them. A `git add -A` would not pick them up either.
+
+</details>
+
+**3.2** Why is `ecr_repositories = []` a deliberate choice here, and not only a saving?
+
+<details><summary>Answer</summary>
+
+The images go to GHCR, so ECR is not needed; but the empty list also tests the template change made after the second
+project: with no repositories the CI role gets no `ecr-push` policy (IAM refuses a statement with no resources). That
+change was checked only with `terraform validate` so far; this project's apply is its first real run.
+
+</details>
+
+**3.3** The cost estimate says 0.425 USD per hour. Why is that not the price of this project's live test?
+
+<details><summary>Answer</summary>
+
+It counts only the platform (and two app nodes). Phase C adds RDS, Cognito, CloudFront, S3 and Secrets Manager, and a
+build pulls the images through the NAT once. The live test's real number comes from the bill afterwards, as in the
+earlier projects (Feedback Insights: 1.59 USD).
 
 </details>
