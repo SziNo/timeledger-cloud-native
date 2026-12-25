@@ -185,9 +185,12 @@ The configuration is not valid:
 
 PostgreSQL 18, schema `timeledger`, two roles. Details and the reasons: `docs/project-notes.md`, phase A2a.
 
-1. **Once per database**, an administrator of the server (the RDS master user) runs `db/bootstrap.sql` with `psql`.
+1. **Before `migrate`**, an administrator of the server (the RDS master user) runs `db/bootstrap.sql` with `psql`.
    It creates the owner role and the app role, the `timeledger` schema (owned by the owner), sets both roles'
-   `search_path`, and closes the `public` schema and temporary tables. The names and passwords come from the
+   `search_path`, and closes the `public` schema and temporary tables. **Safe to run again:** a role that exists gets
+   the password from the environment again (a rotated secret takes effect), and nothing else changes. It needs no
+   superuser: the RDS master user only has `CREATEROLE`, and the script takes the right to create the owner's schema
+   for that one statement (PostgreSQL 16+; the platform repository's phase C1). The names and passwords come from the
    environment, not from the command line:
 
    ```bash
