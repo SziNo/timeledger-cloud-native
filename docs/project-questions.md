@@ -12,6 +12,7 @@ wrong, a line "**The trap**" says what it missed. The notes of each phase are in
 
 4. [Phase C1: the database and its secrets](#4-phase-c1-the-database-and-its-secrets)
 5. [Phase C2: sign-in and the frontend](#5-phase-c2-sign-in-and-the-frontend)
+6. [Phase D: the scripts know the app root](#6-phase-d-the-scripts-know-the-app-root)
 
 ## 1. Phase 0: the repository
 
@@ -231,5 +232,44 @@ dependency cycle?
 CloudFront's headers need the Cognito **domain**, not the app client. The chain is user pool → domain → headers
 policy → distribution → app client. A cycle would come only if the distribution needed the client (for example the
 client id in a header).
+
+</details>
+
+## 6. Phase D: the scripts know the app root
+
+Notes: "Phase D: the scripts know the app root"
+
+**6.1** Why does the teardown destroy `terraform/app` before the Gateways, and not last?
+
+<details><summary>Answer</summary>
+
+The app root reads the cluster and the Gateway's NLB with data sources. Even `terraform destroy` makes a plan first,
+and that plan reads them: without the cluster it fails before deleting anything. And what the app root made would
+block the rest: RDS sits in the VPC's subnets, the CloudFront VPC origin has network interfaces there, so the VPC
+delete would fail.
+
+**The trap:** "destroy in the reverse order of the build" sounds right, and it is; the app root was built last, so it
+goes first among the Terraform roots. Argo CD's Applications go even before it, because they own the app's namespace.
+
+</details>
+
+**6.2** `apply-all.sh` checks the app's tfvars before it builds anything. What would happen without the check, if
+`gateway.scheme` were `internet-facing`?
+
+<details><summary>Answer</summary>
+
+The infra and platform applies (20+ minutes) would succeed, then the app root would make a CloudFront VPC origin to a
+public NLB, and the API would also be reachable directly, around CloudFront and its headers. The check stops it in
+the first second, while nothing costs money yet.
+
+</details>
+
+**6.3** Why is the app root switched on by the presence of its tfvars, and not by a flag?
+
+<details><summary>Answer</summary>
+
+The tfvars must exist for the root to be applied anyway; its presence says "this repository has a configured app". A
+flag would be a second thing to keep in step with it. The template's scripts stay usable for a platform-only build:
+without the file they behave as before.
 
 </details>
