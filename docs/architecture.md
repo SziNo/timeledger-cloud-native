@@ -4,8 +4,8 @@ The project's infrastructure on one page: the parts, the network they live in, a
 reasons behind each part are in [project-notes.md](project-notes.md), phase by phase; the platform underneath (the
 cluster, Karpenter, the Gateway, Argo CD) is explained in the template's guides.
 
-**Status:** written up to phase F (Terraform, the manifests, the deploy workflows; nothing applied yet). The
-parts marked _(G)_ come in that phase; this page is updated with them.
+**Status:** written up to phase G (Terraform, the manifests, the deploy workflows, the alerts and the dashboard;
+nothing applied yet). The live test is phase H.
 
 ## The big picture
 

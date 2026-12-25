@@ -1,0 +1,16 @@
+# Prometheus scrapes the API's /metrics on the management port (8081, named "management" in api-deployment.yaml).
+# A PodMonitor, not a ServiceMonitor: the management port has no Service on purpose (api-service.yaml), so nothing
+# but the kubelet and Prometheus reaches it. The platform's Prometheus selects every PodMonitor of every namespace
+# (podMonitorSelectorNilUsesHelmValues: false), so no special label is needed.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: api
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: api
+  podMetricsEndpoints:
+    - port: management
+      path: /metrics
+      interval: 30s

@@ -1,0 +1,122 @@
+# The app's alerts, evaluated by the platform's Prometheus (ruleSelectorNilUsesHelmValues: false: every
+# PrometheusRule of every namespace). There is no Alertmanager receiver in this lab: a firing alert shows in Grafana
+# (Alerting -> Alert rules) and in Prometheus (/alerts). A receiver (e-mail, Slack) is one setting of the platform;
+# the rules would not change.
+#
+# The metrics: Spring Boot's http_server_requests_seconds_* (uri = the route template, never the raw path: the app's
+# own test), HikariCP's connection pool, and kube-state-metrics for the pods and the Jobs. Only /api routes count:
+# the management port's own requests are left out (uri=~"/api.*").
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: timeledger
+spec:
+  groups:
+    - name: timeledger
+      rules:
+        # No API pod ready: every request through CloudFront gets an error.
+        - alert: TimeledgerApiDown
+          expr: sum(kube_deployment_status_replicas_available{namespace="timeledger", deployment="api"}) < 1
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "No API pod has been ready for 5 minutes"
+            description: >-
+              kubectl -n timeledger get pods,events. Not ready: /readyz checks the database (RDS, the app role's
+              password after a rotation). Pending: Karpenter could not start a node. ImagePullBackOff: the image tag
+              in kustomization.yaml (phase F) or the GHCR package's visibility.
+
+        # Fewer pods than the HPA's minimum for a while: one more failure and the API is down.
+        - alert: TimeledgerApiBelowMinimum
+          expr: sum(kube_deployment_status_replicas_available{namespace="timeledger", deployment="api"}) < 2
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Fewer than 2 API pods ready for 15 minutes"
+            description: >-
+              The second pod waits for a second node (topology spread with minDomains: 2): kubectl -n timeledger
+              describe pod -l app.kubernetes.io/name=api, and Karpenter's logs (kubectl -n kube-system logs -l
+              app.kubernetes.io/name=karpenter).
+
+        # Server errors: the app answers 5xx.
+        - alert: TimeledgerApiServerErrors
+          expr: |
+            sum(rate(http_server_requests_seconds_count{namespace="timeledger", uri=~"/api.*", status=~"5.."}[5m]))
+              / clamp_min(sum(rate(http_server_requests_seconds_count{namespace="timeledger", uri=~"/api.*"}[5m])), 1e-9)
+              > 0.05
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $value | humanizePercentage }} of the API's answers are 5xx"
+            description: The "Warnings and errors" panel of the Timeledger dashboard shows the stack traces.
+
+        # Most requests refused with 401: the identity provider's keys cannot be read (the API then answers 401 but
+        # stays ready, the app's rule), or the client id / issuer in timeledger/config does not match the tokens.
+        - alert: TimeledgerApiMostlyUnauthorized
+          expr: |
+            sum(rate(http_server_requests_seconds_count{namespace="timeledger", uri=~"/api.*", status="401"}[5m]))
+              / clamp_min(sum(rate(http_server_requests_seconds_count{namespace="timeledger", uri=~"/api.*"}[5m])), 1e-9)
+              > 0.5
+            and sum(rate(http_server_requests_seconds_count{namespace="timeledger", uri=~"/api.*"}[5m])) > 0.1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $value | humanizePercentage }} of the API's requests are refused with 401"
+            description: >-
+              Cognito's keys (TIMELEDGER_AUTH_JWKS_URI) unreachable from the pods, or TIMELEDGER_AUTH_ISSUER /
+              _CLIENT_ID not matching the tokens (a rebuilt user pool and pods that did not restart). A lone client
+              with an old token does not fire it: at least 0.1 requests per second are needed.
+
+        # Slow answers on average (the app has no latency histogram: the mean from _sum / _count).
+        - alert: TimeledgerApiSlow
+          expr: |
+            sum(rate(http_server_requests_seconds_sum{namespace="timeledger", uri=~"/api.*"}[5m]))
+              / clamp_min(sum(rate(http_server_requests_seconds_count{namespace="timeledger", uri=~"/api.*"}[5m])), 1e-9)
+              > 1
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "The API's answers take {{ $value | humanizeDuration }} on average"
+            description: >-
+              The "Database connections" panel: waiting for a connection (pending) means the pool or the database. High
+              CPU and the HPA at 6: more load than the ceiling.
+
+        # Requests wait for a database connection: the pool (TIMELEDGER_DB_POOLSIZE) or the database is the limit.
+        - alert: TimeledgerDbConnectionsWaiting
+          expr: max(hikaricp_connections_pending{namespace="timeledger"}) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Requests have been waiting for a database connection for 5 minutes"
+            description: >-
+              db_pool_size in terraform/app (5 per pod) x the pods must stay under the instance's max_connections; slow
+              queries hold connections longer.
+
+        # The API restarts: the memory limit (768Mi) or a failing liveness probe.
+        - alert: TimeledgerApiRestarting
+          expr: sum(increase(kube_pod_container_status_restarts_total{namespace="timeledger", container="api"}[30m])) > 2
+          labels:
+            severity: warning
+          annotations:
+            summary: "The API restarted {{ $value | humanize }} times in 30 minutes"
+            description: >-
+              kubectl -n timeledger describe pod: "OOMKilled" means the memory limit, "Liveness probe failed" a hung
+              process. The previous container's log: kubectl -n timeledger logs <pod> --previous.
+
+        # A Sync hook failed: the bootstrap (roles, schema) or the migration. Argo CD stops the sync there, so the new
+        # version is not deployed (the old pods keep running).
+        - alert: TimeledgerSyncHookFailed
+          expr: max by (job_name) (kube_job_status_failed{namespace="timeledger", job_name=~"bootstrap|migrate"}) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: "The {{ $labels.job_name }} Job failed: Argo CD stopped the sync"
+            description: >-
+              kubectl -n timeledger logs job/{{ $labels.job_name }}. bootstrap: the master password, TLS (the RDS CA
+              bundle). migrate: a migration error; fix it in a new commit, Argo CD retries the sync.

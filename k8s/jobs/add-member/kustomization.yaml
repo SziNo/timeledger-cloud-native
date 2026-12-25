@@ -1,0 +1,16 @@
+# The first admin of a tenant: a one-off Job, applied by hand once the app runs (phase H), NOT by Argo CD.
+#   kubectl apply -k k8s/jobs/add-member
+#   kubectl -n timeledger wait --for=condition=complete job/add-member --timeout=5m
+#   kubectl -n timeledger logs job/add-member
+# Not in k8s/apps on purpose: it is an operator's action, not a desired state; a Job that Argo CD re-ran would act
+# again on every sync.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: timeledger # the app's namespace (Argo CD made it)
+resources:
+  - job.yaml
+# The same image and tag as the app (k8s/apps/timeledger/kustomization.yaml): deploy-api.yml updates all three.
+images:
+  - name: api
+    newName: ghcr.io/szino/timeledger-cloud-native/api
+    newTag: bbe1523cae96c3b170b170628aef13663bab3f0f

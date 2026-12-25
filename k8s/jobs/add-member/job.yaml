@@ -1,0 +1,74 @@
+# Adds a person to a tenant by e-mail, as the APP role (the app's README: add-member never needs the owner's
+# settings). The person's sign-in account is made in Cognito (admin-create-user, with custom:tenant_id); at the first
+# sign-in the app links the two by the verified e-mail. The values are not in git (an e-mail address is personal
+# data): they come from the ConfigMap first-admin, made by hand just before:
+#   kubectl -n timeledger create configmap first-admin --from-literal=TENANT_ID=<the id create-tenant logged> \
+#     --from-literal=MEMBER_EMAIL=<e-mail> --from-literal=MEMBER_NAME="<name>"
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: add-member
+  labels:
+    app.kubernetes.io/part-of: timeledger
+spec:
+  backoffLimit: 0 # no retry: "already a member" would only fail again
+  ttlSecondsAfterFinished: 600 # gone after 10 minutes: its log can be read until then
+  activeDeadlineSeconds: 300
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: add-member
+    spec:
+      serviceAccountName: jobs
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      nodeSelector:
+        node-role: apps
+      securityContext:
+        runAsNonRoot: true # (restricted)
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault # (restricted)
+      containers:
+        - name: add-member
+          image: api # kustomization.yaml: the same image and tag as the app
+          args:
+            [
+              "add-member",
+              "--tenant=$(TENANT_ID)",
+              "--email=$(MEMBER_EMAIL)",
+              "--name=$(MEMBER_NAME)",
+              "--role=admin",
+            ]
+          # The database's address and the app role: the Secret "api" (its TIMELEDGER_AUTH_* keys are not secret and
+          # not read by add-member).
+          envFrom:
+            - secretRef:
+                name: api
+            - configMapRef:
+                name: first-admin
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              memory: 768Mi
+          securityContext:
+            allowPrivilegeEscalation: false # (restricted)
+            capabilities:
+              drop: ["ALL"] # (restricted)
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: rds-ca
+              mountPath: /etc/timeledger/rds-ca # the path in TIMELEDGER_DB_SSLROOTCERT
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: rds-ca
+          configMap:
+            name: rds-ca # made by Argo CD with the app, a fixed name for exactly these Jobs (k8s/apps/timeledger)

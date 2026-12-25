@@ -1,0 +1,71 @@
+# Makes a tenant (a company) as the owner role; its log line has the new id in "tenantId" (the app's README).
+# The name and time zone are not in git: they come from the ConfigMap first-tenant, made by hand just before:
+#   kubectl -n timeledger create configmap first-tenant --from-literal=TENANT_NAME="Example Ltd" \
+#     --from-literal=TENANT_TIME_ZONE=Europe/Budapest
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: create-tenant
+  labels:
+    app.kubernetes.io/part-of: timeledger
+spec:
+  backoffLimit: 0 # no retry: a second try would make a second tenant
+  ttlSecondsAfterFinished: 600 # gone after 10 minutes: its log can be read until then
+  activeDeadlineSeconds: 300
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: create-tenant
+    spec:
+      serviceAccountName: jobs
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      nodeSelector:
+        node-role: apps
+      securityContext:
+        runAsNonRoot: true # (restricted)
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault # (restricted)
+      containers:
+        - name: create-tenant
+          image: api # kustomization.yaml: the same image and tag as the app
+          # $(VAR): Kubernetes puts the environment variable's value into the argument (no shell in between).
+          args:
+            [
+              "create-tenant",
+              "--name=$(TENANT_NAME)",
+              "--time-zone=$(TENANT_TIME_ZONE)",
+            ]
+          # The database's address and the OWNER role (create-tenant writes the tenant row as the owner, like migrate):
+          # the Secret "migrate" (k8s/apps/timeledger/externalsecrets.yaml). Never the app role's password.
+          envFrom:
+            - secretRef:
+                name: migrate
+            - configMapRef:
+                name: first-tenant
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              memory: 768Mi
+          securityContext:
+            allowPrivilegeEscalation: false # (restricted)
+            capabilities:
+              drop: ["ALL"] # (restricted)
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: rds-ca
+              mountPath: /etc/timeledger/rds-ca # the path in TIMELEDGER_DB_SSLROOTCERT
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: rds-ca
+          configMap:
+            name: rds-ca # made by Argo CD with the app, a fixed name for exactly these Jobs (k8s/apps/timeledger)

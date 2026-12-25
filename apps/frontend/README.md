@@ -118,7 +118,8 @@ and Los Angeles (west of UTC) to prove it.
 
 ## Too many requests (429)
 
-The gateway limits each tenant (A9's "Before the platform" list); the API itself does not. After a `429` the frame
+A `429` can come from in front of the API (the platform); the API itself does not limit. A per-tenant limit at the
+platform's gateway is planned but not in place yet (the platform repository's notes, phase G). After a `429` the frame
 shows how long to wait, from `Retry-After` (seconds or an HTTP date; 30 seconds without one, at most 10 minutes), and
 counts down. Nothing is retried by itself: that would only add to the load.
 

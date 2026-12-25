@@ -2757,3 +2757,350 @@ jobs:
           aws cloudfront wait invalidation-completed --distribution-id "$DISTRIBUTION" --id "$id"
           echo "### Frontend deployed (invalidation $id)" >> "$GITHUB_STEP_SUMMARY"
 ```
+
+---
+
+## Phase G: observability, the one-off Jobs, the live test's checklist
+
+### What was done
+
+- **`k8s/apps/timeledger/podmonitor.yaml`:** Prometheus scrapes `/metrics` on the management port (8081), which has
+  no Service on purpose.
+- **`k8s/apps/timeledger/prometheusrule.yaml`:** eight alerts: the API down (critical), below its minimum of two pods,
+  5xx answers, mostly 401s (the identity provider's keys or settings), slow answers, requests waiting for a database
+  connection, restarts, a failed Sync hook (bootstrap or migrate).
+- **`k8s/apps/timeledger/dashboards/timeledger.json`:** a Grafana dashboard, shipped as a ConfigMap labelled
+  `grafana_dashboard=1` (the platform's sidecar reads every namespace): traffic and answer times per route, 401/403,
+  the HPA's desired and ready pods, CPU and memory per pod against the request and the limit, the JVM heap and GC,
+  the database connections, restarts, **requests per tenant from the request log** (Loki), warnings and errors.
+- **`k8s/jobs/create-tenant`, `k8s/jobs/add-member`:** one-off Jobs for the first tenant and its admin, applied by
+  hand in phase H. Their values (a company name, an e-mail address) are not in git: they come from a ConfigMap made by
+  hand just before (`$(VAR)` in the Job's arguments). `create-tenant` gets the owner's settings (the Secret `migrate`),
+  `add-member` the app role's (the Secret `api`), as the app's README asks.
+- **`deploy-api.yml`:** the bot writes the new tag into the Jobs' kustomizations too.
+- **`apps/frontend/README.md`:** the 429 paragraph no longer says the gateway limits each tenant (below).
+- **The live test's checklist** (below), platform and project.
+
+### Why: the decisions
+
+| Decision                  | Chosen                                                                               | Rejected, and why                                                                                                                                                               |
+| ------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| latency alert and panels  | **the mean (`_sum / _count`) and the max per route**                                 | percentiles: the app records no histogram, and turning one on is a change in the app (`apps/`) for a lab; the mean and the max show a slow route well enough                    |
+| the 401 alert             | **more than half 401, and at least 0.1 requests per second**                         | any 401: one browser with an expired token would fire it. Without the rate floor, two bad requests at night would be "100 %"                                                    |
+| per-tenant numbers        | **from the request log** (Loki), not a metric label                                  | a `tenant` label on the metrics: one time series per tenant and route, growing with every customer (a cardinality problem); the log already has the tenant's id                 |
+| the one-off Jobs' values  | **a ConfigMap made by hand** (`kubectl create configmap`), `$(VAR)` in the arguments | values in git: an e-mail address is personal data in a public repository. A shell in the container: the app's image has none to rely on, and Kubernetes expands `$(VAR)` itself |
+| which Secret the Jobs get | `create-tenant`: `migrate` (owner); `add-member`: `api` (app role)                   | one Secret with both: the app's own rule (each process only its own)                                                                                                            |
+
+### The per-tenant rate limit: decided, not now
+
+The app's frontend handles a `429`, and its README said "the gateway limits each tenant". The options, with what
+each needs:
+
+| Option                                 | What it needs                                                                                                                                                                        |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Envoy Gateway, per tenant              | the tenant from the token: a JWT `SecurityPolicy` (its issuer holds the user pool's id, new with every build) plus **global** rate limiting, which needs a Redis run by the platform |
+| Envoy Gateway, local limit             | no Redis, but a local limit cannot count per header value: one budget for everybody, per Envoy replica (an overload guard, not fairness)                                             |
+| AWS WAF on CloudFront, rate-based rule | per client IP, not per tenant (a company behind one NAT is one IP); a monthly fee per web ACL and rule                                                                               |
+| in the app (a token bucket per tenant) | a change in `apps/`, the very thing the app left to the platform                                                                                                                     |
+
+**Decision: none of them in this project.** The real one (per tenant) is a platform feature: a Redis, Envoy
+Gateway's global rate limit, and the tenant from the token. It belongs to the template, not to one app, and it is on
+the list for the "production-grade" round. Until then the dashboard shows requests per tenant (from the logs), so a
+noisy tenant is visible, and the app's README says plainly that no limit is in place.
+
+### Checked
+
+- `kustomize build` + `kubeconform` (the CI's script, `.github/scripts/kubeconform-dir.sh`): `k8s/apps/timeledger`
+  17 objects, `k8s/jobs/create-tenant` and `add-member` one each, all valid (the PodMonitor and PrometheusRule against
+  the pinned CRD catalog);
+- `promtool check rules` (Prometheus 3.5.0): 8 rules; `promtool test rules` with made-up series: the 401 alert fires
+  at 91 % with the right text, the Sync hook alert names the Job, the "API down" alert stays quiet with one pod;
+- `actionlint` on `deploy-api.yml`;
+- not yet: the alerts and the dashboard on a real cluster (phase H, below).
+
+### The live test (phase H): the checklist
+
+The last big test of the platform for a while: the AIOps template comes next, and it is built from this template
+(upstream). So phase H checks the project AND everything of the platform the earlier projects could not or did not.
+What it finds goes back into the template.
+
+**Before:** the AWS profile works (`aws sts get-caller-identity`), no leftovers from earlier runs, the cost estimate
+(`./scripts/cost-estimate.sh --app-nodes 1`: about 0.41 USD an hour).
+
+| #   | What                                                            | How                                                                                                                                                      | Level    |
+| --- | --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
+| 1   | the build, with an empty `ecr_repositories`                     | `./scripts/apply-all.sh` (about 60–80 minutes); infra without ECR                                                                                        | platform |
+| 2   | Argo CD's first sync and the ApplicationSet's retry             | `kubectl -n argocd get applications`; the first sync may fail before terraform/app, then succeeds by itself                                              | platform |
+| 3   | restricted PSA on the app's namespace                           | `kubectl get ns timeledger --show-labels`; every pod admitted                                                                                            | platform |
+| 4   | the bootstrap on RDS without superuser, the migration           | `kubectl -n timeledger logs job/bootstrap`, `job/migrate`: exit 0                                                                                        | project  |
+| 5   | two API pods on two nodes from the first sync (`minDomains: 2`) | `kubectl -n timeledger get pods -o wide`: two different nodes, even if only one apps node existed                                                        | platform |
+| 6   | the start on a real node (the 40 s startupProbe)                | `kubectl -n timeledger describe pod`: no startup probe failures; the time to ready                                                                       | project  |
+| 7   | the frontend deploy, `config.json` stays Terraform's            | `github-ci-secrets.sh` (apply-all offers it), `gh workflow run deploy-frontend.yml`, approve; `curl https://<distribution>/config.json`: the Cognito one | project  |
+| 8   | the first tenant and admin                                      | `k8s/jobs/create-tenant`, Cognito `admin-create-user` (with `custom:tenant_id`), `k8s/jobs/add-member`                                                   | project  |
+| 9   | sign-in, the access token's claims                              | the browser; `tenant_id`, `email`, `email_verified` (a boolean) in the access token, decoded locally                                                     | project  |
+| 10  | no CSP violation (two Cognito origins)                          | the browser's console during sign-in, renewal, sign-out                                                                                                  | project  |
+| 11  | refresh token rotation                                          | the app keeps working past several 5-minute renewals; an old refresh token used again is refused (`invalid_grant`)                                       | project  |
+| 12  | the headers on CloudFront                                       | `curl -sI` on `/` and `/api/me`                                                                                                                          | project  |
+| 13  | the client's IP in the request log                              | the API's request log: `ip` is the browser's address, not the Gateway's                                                                                  | project  |
+| 14  | **Karpenter with more than two nodes**, then consolidation      | `minReplicas: 6` in a pull request (6 x 500m): new nodes come; revert it: the nodes go, the PDB keeps one pod during the drain                           | platform |
+| 15  | the HPA on real load (optional)                                 | a load pod in the cluster with a fresh token; desired pods climb, Karpenter follows                                                                      | platform |
+| 16  | an alert really fires                                           | about a request a second with a wrong token through CloudFront for 6 minutes: `TimeledgerApiMostlyUnauthorized` in Grafana / Prometheus                  | platform |
+| 17  | the app's dashboard appears (sidecar, every namespace)          | Grafana: "Timeledger", panels with data, requests per tenant                                                                                             | platform |
+| 18  | `external-secrets` is denied to Argo CD                         | the AppProject's destinations list it (`kubectl -n argocd get appproject project -o yaml`)                                                               | platform |
+| 19  | a second deploy and a rollback                                  | a small change in `apps/api`: the bot's pull request, a rolling update without errors; `git revert` of the bot's commit: the previous tag comes back     | project  |
+| 20  | the cost guardian's AI summary (Amazon Nova)                    | `./scripts/cost-guardian.sh test`: the e-mail has the summary                                                                                            | platform |
+| 21  | the internal NLB and CloudFront's VPC origin                    | the API answers only through CloudFront; the NLB has no public address                                                                                   | platform |
+| 22  | the teardown, nothing left                                      | `./scripts/teardown.sh`: step 2b, the leftover report empty (RDS, CloudFront, Cognito, Lambda, secrets); then the cost guardian destroyed too            | platform |
+| 23  | the bill                                                        | Cost Explorer the next day: Cognito Essentials, RDS, the total against the estimate                                                                      | both     |
+
+The exact commands come in phase H, step by step.
+
+### The code, with its comments
+
+`k8s/apps/timeledger/prometheusrule.yaml`
+
+```yaml
+# The app's alerts, evaluated by the platform's Prometheus (ruleSelectorNilUsesHelmValues: false: every
+# PrometheusRule of every namespace). There is no Alertmanager receiver in this lab: a firing alert shows in Grafana
+# (Alerting -> Alert rules) and in Prometheus (/alerts). A receiver (e-mail, Slack) is one setting of the platform;
+# the rules would not change.
+#
+# The metrics: Spring Boot's http_server_requests_seconds_* (uri = the route template, never the raw path: the app's
+# own test), HikariCP's connection pool, and kube-state-metrics for the pods and the Jobs. Only /api routes count:
+# the management port's own requests are left out (uri=~"/api.*").
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: timeledger
+spec:
+  groups:
+    - name: timeledger
+      rules:
+        # No API pod ready: every request through CloudFront gets an error.
+        - alert: TimeledgerApiDown
+          expr: sum(kube_deployment_status_replicas_available{namespace="timeledger", deployment="api"}) < 1
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "No API pod has been ready for 5 minutes"
+            description: >-
+              kubectl -n timeledger get pods,events. Not ready: /readyz checks the database (RDS, the app role's
+              password after a rotation). Pending: Karpenter could not start a node. ImagePullBackOff: the image tag
+              in kustomization.yaml (phase F) or the GHCR package's visibility.
+
+        # Fewer pods than the HPA's minimum for a while: one more failure and the API is down.
+        - alert: TimeledgerApiBelowMinimum
+          expr: sum(kube_deployment_status_replicas_available{namespace="timeledger", deployment="api"}) < 2
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Fewer than 2 API pods ready for 15 minutes"
+            description: >-
+              The second pod waits for a second node (topology spread with minDomains: 2): kubectl -n timeledger
+              describe pod -l app.kubernetes.io/name=api, and Karpenter's logs (kubectl -n kube-system logs -l
+              app.kubernetes.io/name=karpenter).
+
+        # Server errors: the app answers 5xx.
+        - alert: TimeledgerApiServerErrors
+          expr: |
+            sum(rate(http_server_requests_seconds_count{namespace="timeledger", uri=~"/api.*", status=~"5.."}[5m]))
+              / clamp_min(sum(rate(http_server_requests_seconds_count{namespace="timeledger", uri=~"/api.*"}[5m])), 1e-9)
+              > 0.05
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $value | humanizePercentage }} of the API's answers are 5xx"
+            description: The "Warnings and errors" panel of the Timeledger dashboard shows the stack traces.
+
+        # Most requests refused with 401: the identity provider's keys cannot be read (the API then answers 401 but
+        # stays ready, the app's rule), or the client id / issuer in timeledger/config does not match the tokens.
+        - alert: TimeledgerApiMostlyUnauthorized
+          expr: |
+            sum(rate(http_server_requests_seconds_count{namespace="timeledger", uri=~"/api.*", status="401"}[5m]))
+              / clamp_min(sum(rate(http_server_requests_seconds_count{namespace="timeledger", uri=~"/api.*"}[5m])), 1e-9)
+              > 0.5
+            and sum(rate(http_server_requests_seconds_count{namespace="timeledger", uri=~"/api.*"}[5m])) > 0.1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $value | humanizePercentage }} of the API's requests are refused with 401"
+            description: >-
+              Cognito's keys (TIMELEDGER_AUTH_JWKS_URI) unreachable from the pods, or TIMELEDGER_AUTH_ISSUER /
+              _CLIENT_ID not matching the tokens (a rebuilt user pool and pods that did not restart). A lone client
+              with an old token does not fire it: at least 0.1 requests per second are needed.
+
+        # Slow answers on average (the app has no latency histogram: the mean from _sum / _count).
+        - alert: TimeledgerApiSlow
+          expr: |
+            sum(rate(http_server_requests_seconds_sum{namespace="timeledger", uri=~"/api.*"}[5m]))
+              / clamp_min(sum(rate(http_server_requests_seconds_count{namespace="timeledger", uri=~"/api.*"}[5m])), 1e-9)
+              > 1
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "The API's answers take {{ $value | humanizeDuration }} on average"
+            description: >-
+              The "Database connections" panel: waiting for a connection (pending) means the pool or the database. High
+              CPU and the HPA at 6: more load than the ceiling.
+
+        # Requests wait for a database connection: the pool (TIMELEDGER_DB_POOLSIZE) or the database is the limit.
+        - alert: TimeledgerDbConnectionsWaiting
+          expr: max(hikaricp_connections_pending{namespace="timeledger"}) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Requests have been waiting for a database connection for 5 minutes"
+            description: >-
+              db_pool_size in terraform/app (5 per pod) x the pods must stay under the instance's max_connections; slow
+              queries hold connections longer.
+
+        # The API restarts: the memory limit (768Mi) or a failing liveness probe.
+        - alert: TimeledgerApiRestarting
+          expr: sum(increase(kube_pod_container_status_restarts_total{namespace="timeledger", container="api"}[30m])) > 2
+          labels:
+            severity: warning
+          annotations:
+            summary: "The API restarted {{ $value | humanize }} times in 30 minutes"
+            description: >-
+              kubectl -n timeledger describe pod: "OOMKilled" means the memory limit, "Liveness probe failed" a hung
+              process. The previous container's log: kubectl -n timeledger logs <pod> --previous.
+
+        # A Sync hook failed: the bootstrap (roles, schema) or the migration. Argo CD stops the sync there, so the new
+        # version is not deployed (the old pods keep running).
+        - alert: TimeledgerSyncHookFailed
+          expr: max by (job_name) (kube_job_status_failed{namespace="timeledger", job_name=~"bootstrap|migrate"}) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: "The {{ $labels.job_name }} Job failed: Argo CD stopped the sync"
+            description: >-
+              kubectl -n timeledger logs job/{{ $labels.job_name }}. bootstrap: the master password, TLS (the RDS CA
+              bundle). migrate: a migration error; fix it in a new commit, Argo CD retries the sync.
+```
+
+`k8s/apps/timeledger/podmonitor.yaml`
+
+```yaml
+# Prometheus scrapes the API's /metrics on the management port (8081, named "management" in api-deployment.yaml).
+# A PodMonitor, not a ServiceMonitor: the management port has no Service on purpose (api-service.yaml), so nothing
+# but the kubelet and Prometheus reaches it. The platform's Prometheus selects every PodMonitor of every namespace
+# (podMonitorSelectorNilUsesHelmValues: false), so no special label is needed.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: api
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: api
+  podMetricsEndpoints:
+    - port: management
+      path: /metrics
+      interval: 30s
+```
+
+`k8s/jobs/add-member/job.yaml`
+
+```yaml
+# Adds a person to a tenant by e-mail, as the APP role (the app's README: add-member never needs the owner's
+# settings). The person's sign-in account is made in Cognito (admin-create-user, with custom:tenant_id); at the first
+# sign-in the app links the two by the verified e-mail. The values are not in git (an e-mail address is personal
+# data): they come from the ConfigMap first-admin, made by hand just before:
+#   kubectl -n timeledger create configmap first-admin --from-literal=TENANT_ID=<the id create-tenant logged> \
+#     --from-literal=MEMBER_EMAIL=<e-mail> --from-literal=MEMBER_NAME="<name>"
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: add-member
+  labels:
+    app.kubernetes.io/part-of: timeledger
+spec:
+  backoffLimit: 0 # no retry: "already a member" would only fail again
+  ttlSecondsAfterFinished: 600 # gone after 10 minutes: its log can be read until then
+  activeDeadlineSeconds: 300
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: add-member
+    spec:
+      serviceAccountName: jobs
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      nodeSelector:
+        node-role: apps
+      securityContext:
+        runAsNonRoot: true # (restricted)
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault # (restricted)
+      containers:
+        - name: add-member
+          image: api # kustomization.yaml: the same image and tag as the app
+          args:
+            [
+              "add-member",
+              "--tenant=$(TENANT_ID)",
+              "--email=$(MEMBER_EMAIL)",
+              "--name=$(MEMBER_NAME)",
+              "--role=admin",
+            ]
+          # The database's address and the app role: the Secret "api" (its TIMELEDGER_AUTH_* keys are not secret and
+          # not read by add-member).
+          envFrom:
+            - secretRef:
+                name: api
+            - configMapRef:
+                name: first-admin
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              memory: 768Mi
+          securityContext:
+            allowPrivilegeEscalation: false # (restricted)
+            capabilities:
+              drop: ["ALL"] # (restricted)
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: rds-ca
+              mountPath: /etc/timeledger/rds-ca # the path in TIMELEDGER_DB_SSLROOTCERT
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: rds-ca
+          configMap:
+            name: rds-ca # made by Argo CD with the app, a fixed name for exactly these Jobs (k8s/apps/timeledger)
+```
+
+`k8s/jobs/add-member/kustomization.yaml`
+
+```yaml
+# The first admin of a tenant: a one-off Job, applied by hand once the app runs (phase H), NOT by Argo CD.
+#   kubectl apply -k k8s/jobs/add-member
+#   kubectl -n timeledger wait --for=condition=complete job/add-member --timeout=5m
+#   kubectl -n timeledger logs job/add-member
+# Not in k8s/apps on purpose: it is an operator's action, not a desired state; a Job that Argo CD re-ran would act
+# again on every sync.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: timeledger # the app's namespace (Argo CD made it)
+resources:
+  - job.yaml
+# The same image and tag as the app (k8s/apps/timeledger/kustomization.yaml): deploy-api.yml updates all three.
+images:
+  - name: api
+    newName: ghcr.io/szino/timeledger-cloud-native/api
+    newTag: bbe1523cae96c3b170b170628aef13663bab3f0f
+```

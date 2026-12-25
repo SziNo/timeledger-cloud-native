@@ -4,7 +4,7 @@
 #     -> image: build it (as app-ci's app-image does), smoke-test it, push it to GHCR as
 #               ghcr.io/<owner>/<repo>/api:<commit SHA>
 #     -> bump:  the deploy bot (a GitHub App) opens a pull request that writes the SHA into
-#               k8s/apps/timeledger/kustomization.yaml and turns on auto-merge
+#               k8s/apps/timeledger/kustomization.yaml (and k8s/jobs/*) and turns on auto-merge
 #     -> the required checks run on it, the ruleset merges it, Argo CD sees the new tag in git and syncs:
 #        the bootstrap and the migration (Sync hooks), then the API rolls over to the new image.
 #
@@ -148,10 +148,12 @@ jobs:
         env:
           SHA: ${{ github.sha }}
         run: |
-          # yq (on the runner) edits the YAML in place and keeps the comments
-          file=k8s/apps/timeledger/kustomization.yaml
-          yq -i '(.images[] | select(.name == "api")).newTag = strenv(SHA)' "$file"
-          grep -n "newTag:" "$file"
+          # yq (on the runner) edits the YAML in place and keeps the comments. The app and its one-off Jobs
+          # (k8s/jobs: create-tenant, add-member) always use the same image.
+          for file in k8s/apps/timeledger/kustomization.yaml k8s/jobs/*/kustomization.yaml; do
+            yq -i '(.images[] | select(.name == "api")).newTag = strenv(SHA)' "$file"
+            grep -n "newTag:" "$file"
+          done
           if git diff --quiet; then
             echo "The tag is already $SHA: nothing to deploy"
             echo "unchanged=true" >> "$GITHUB_ENV"
