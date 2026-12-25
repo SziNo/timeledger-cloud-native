@@ -9,63 +9,80 @@ in that phase; this page is updated with them.
 
 ## The big picture
 
-Solid arrows: a request at run time. Dashed arrows: a deploy or a setting (GitOps, CI, secrets).
+Two diagrams, so each stays readable in GitHub's page width: the path of a request at run time, then how the parts
+get there (deploys, secrets, images). Each sits in the network it runs in. GitHub's diagram viewer can pan and zoom
+with the buttons at its corner; the full-screen button does not always work there.
+
+### A request at run time
 
 ```mermaid
-flowchart LR
+flowchart TB
   user(["Browser"])
 
-  subgraph github["GitHub"]
-    repo["Repository<br/>(k8s/apps, apps/)"]
-    actions["GitHub Actions<br/>(F)"]
-    ghcr["GHCR: the API image<br/>(F)"]
-  end
-
-  subgraph edge["AWS, global (outside the VPC)"]
+  subgraph edge["AWS, global: outside the VPC"]
     cf["CloudFront<br/>https://&lt;id&gt;.cloudfront.net"]
   end
 
-  subgraph regional["AWS, eu-west-1 (outside the VPC)"]
+  subgraph regional["AWS, eu-west-1: outside the VPC"]
     s3[("S3: the frontend build<br/>+ config.json")]
-    cognito["Cognito user pool<br/>managed login, token endpoint"]
-    lambda["Lambda:<br/>Pre Token Generation V2"]
+    cognito["Cognito<br/>managed login, token endpoint"]
+    lambda["Lambda: Pre Token<br/>Generation V2"]
+  end
+
+  subgraph vpc["VPC, private subnets: no public address"]
+    vpco["CloudFront VPC origin<br/>(its network interfaces)"]
+    nlb["Internal NLB"]
+    subgraph eks["EKS cluster"]
+      envoy["Envoy Gateway<br/>HTTPRoute /api/* (E)"]
+      api["API pods, 2-6<br/>port 8080 (E)"]
+    end
+    rds[("RDS PostgreSQL 18<br/>TLS only")]
+  end
+
+  user -- "1. /, /week, /config.json" --> cf
+  cf -- "OAC, signed" --> s3
+  user -- "2. sign-in, tokens" --> cognito
+  cognito -- "each token" --> lambda
+  user -- "3. /api/* + bearer token" --> cf
+  cf -- "/api/*, not cached" --> vpco
+  vpco --> nlb --> envoy --> api
+  api -- "5432, verify-full" --> rds
+  api -. "public keys (JWKS)<br/>via the NAT gateway" .-> cognito
+```
+
+### Deploys, secrets and images
+
+```mermaid
+flowchart TB
+  subgraph github["GitHub"]
+    repo["Repository<br/>k8s/apps, apps/"]
+    actions["GitHub Actions (F)"]
+    ghcr["GHCR: the API image (F)"]
+  end
+
+  subgraph regional["AWS, eu-west-1: outside the VPC"]
+    s3[("S3 + CloudFront<br/>the frontend")]
     sm[("Secrets Manager<br/>timeledger/*")]
   end
 
   subgraph vpc["VPC"]
-    subgraph public["Public subnets"]
-      nat["NAT gateway"]
-    end
-    subgraph private["Private subnets"]
-      vpco["CloudFront VPC origin<br/>(its network interfaces)"]
-      nlb["Internal NLB<br/>(no public address)"]
-      subgraph eks["EKS cluster (nodes: Karpenter)"]
-        envoy["Envoy Gateway<br/>HTTPRoute /api/* (E)"]
-        api["API pods, 2-6<br/>port 8080 (E)"]
-        jobs["bootstrap + migrate Jobs<br/>Sync hooks (E)"]
-        eso["External Secrets"]
-        argo["Argo CD"]
-      end
-      rds[("RDS PostgreSQL 18<br/>TLS only")]
+    nat["NAT gateway<br/>public subnet"]
+    subgraph eks["EKS cluster, private subnets"]
+      argo["Argo CD"]
+      eso["External Secrets"]
+      pods["API pods, Jobs (E)"]
     end
   end
 
-  user -- "/, /week, /config.json" --> cf
-  user -- "/api/* + bearer token" --> cf
-  user -- "sign-in, tokens" --> cognito
-  cf -- "OAC (signed)" --> s3
-  cf -- "/api/*" --> vpco --> nlb --> envoy --> api
-  api -- "5432, verify-full" --> rds
-  jobs -- "5432" --> rds
-  cognito -- "every token" --> lambda
-  api -. "public keys (JWKS), via NAT" .-> cognito
-
-  argo -. "pulls manifests, via NAT" .-> repo
-  eso -. "reads, Pod Identity" .-> sm
-  eso -. "Kubernetes Secrets" .-> api
-  actions -. "OIDC role: upload, invalidate" .-> s3
-  actions -. "push" .-> ghcr
-  api -. "image pull, via NAT" .-> ghcr
+  actions -- "OIDC role:<br/>upload, invalidate" --> s3
+  actions -- "push" --> ghcr
+  argo -- "pulls the manifests" --> nat
+  nat --> repo
+  argo -- "applies" --> pods
+  eso -- "reads, Pod Identity" --> sm
+  eso -- "Kubernetes Secrets" --> pods
+  pods -- "image pull" --> nat
+  nat --> ghcr
 ```
 
 ## Where each part lives, and who makes it
