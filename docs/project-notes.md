@@ -1832,3 +1832,529 @@ PRICE_DB_GP3_GB_MONTH=0.127 # list price: RDS gp3 storage (backups up to the dat
 PRICE_SECRET_MONTH=0.40     # list price: one Secrets Manager secret (4: db-admin, db-owner, db-app, config)
 SECRETS=4
 ```
+
+---
+
+## Phase E: the manifests (what Argo CD deploys)
+
+### What was done
+
+`k8s/apps/timeledger/`, one Kustomize folder: the platform's ApplicationSet makes an Argo CD Application and the
+namespace `timeledger` from it.
+
+| File                           | What                                                                                               | Wave |
+| ------------------------------ | -------------------------------------------------------------------------------------------------- | ---- |
+| `serviceaccounts.yaml`         | `api` and `jobs`: no AWS role, no Kubernetes token                                                 | -3   |
+| `externalsecrets.yaml`         | three Secrets, **one per process**, each with only its own keys: `bootstrap`, `migrate`, `api`     | -3   |
+| `kustomization.yaml`           | ConfigMaps from files: the RDS CA bundle (`rds-ca/`) and `bootstrap.sql` (`bootstrap/`); the image | -3   |
+| `bootstrap-job.yaml`           | Sync hook: `psql -f bootstrap.sql` as the RDS master user (the official PostgreSQL image)          | -2   |
+| `migrate-job.yaml`             | Sync hook: the app's `migrate` command (Flyway) as the owner role                                  | -1   |
+| `api-deployment.yaml`          | the API: the app's measured resources and probes, spread over two nodes (`minDomains: 2`)          | 0    |
+| `api-service.yaml`             | port 80 → 8080 only; the management port 8081 has no Service                                       | 0    |
+| `api-httproute.yaml`           | `/api` on the platform's internal Gateway                                                          | 0    |
+| `api-hpa.yaml`, `api-pdb.yaml` | 2–6 pods on CPU, a 10-minute scale-down window; one pod always stays during a drain                | 0    |
+
+Also:
+
+- **`.gitignore`:** the exception `!k8s/apps/*/rds-ca/*.pem` (public certificates, Argo CD reads them from git).
+- **`app-ci.yml`, `app-lint`:** a new step fails if `k8s/apps/timeledger/bootstrap/bootstrap.sql` differs from
+  `apps/api/db/bootstrap.sql`, or the PostgreSQL image of the bootstrap Job differs from `apps/compose.yaml`'s.
+- **`terraform/app/secrets.tf`:** `TIMELEDGER_DB_SSLROOTCERT` points to `eu-west-1-bundle.pem` (C1 named a global
+  bundle; the regional one, the same file as in Feedback Insights, is what the folder holds).
+- **`docs/architecture.md`:** the status says phase E.
+
+### Why: the decisions
+
+| Decision                        | Chosen                                                             | Rejected, and why                                                                                                                                                                                     |
+| ------------------------------- | ------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| who runs `bootstrap.sql`        | **its own Job** with the official PostgreSQL image (psql), wave -2 | an init container of the migrate Job: the master password would sit in the migrate pod. psql in the app's image: a bigger image, and the app would carry a platform step                              |
+| which secrets a pod gets        | **one ExternalSecret per process**, key by key (`data`)            | `dataFrom.extract` of whole secrets (Feedback Insights): every process would get every key of `config`, and the API the owner's password if it were in the same secret. The app's rule: only its own  |
+| PreSync or Sync hooks           | **Sync hooks in waves** -2 and -1                                  | PreSync: it runs before every normal resource, so on the first sync the Secrets (wave -3) would not exist yet and the Jobs would wait for ever (the Feedback Insights lesson)                         |
+| `bootstrap.sql` in the folder   | **a copy, checked by CI**                                          | a path to `apps/` in `kustomization.yaml`: Kustomize refuses files outside the folder, and turning that off is an Argo CD setting for the whole platform. Without a check: the copy drifts in silence |
+| the RDS CA ConfigMap's name     | **fixed** (`rds-ca`)                                               | with a content hash: the one-off commands of phase H (create-tenant, add-member) mount it and cannot know the hash. `bootstrap-sql` keeps its hash: only the bootstrap Job uses it                    |
+| `terminationGracePeriodSeconds` | **35**                                                             | 30 (the app's list): the 5-second preStop comes first, then the app's 25 seconds, so 30 would SIGKILL right at the end                                                                                |
+| the HPA's scale-down window     | **10 minutes**                                                     | 5 minutes (Feedback Insights): a JVM's cold start makes removing a warm pod and starting a cold one later expensive; the app's notes ask for a window on purpose                                      |
+| two API pods on two nodes       | **`minDomains: 2`** on the node spread                             | without it: with one apps node both pods stack on it, and one spot interruption takes the API down. The template's open point, checked live in H                                                      |
+| the image tag before phase F    | **`not-built-yet`**                                                | a made-up SHA: looks real. The deploy workflow writes the real one (phase F); until then the Jobs and pods wait in ImagePullBackOff, which is honest                                                  |
+
+### Not in this phase, on purpose
+
+- **The per-tenant rate limit at the Gateway** (the app's frontend README says "the gateway limits each tenant").
+  The tenant is inside the token, so Envoy would have to read the token: a JWT policy whose issuer contains the user
+  pool's id, which changes with every build and cannot be written in git. Decided in phase G (with the metrics and
+  the alerts), with the options measured; until then the API has no limit in front of it.
+- **The PodMonitor and the alerts** (port 8081, `/metrics`): phase G.
+- **NetworkPolicies:** not in the template's other projects either; the "production-grade" round later.
+
+### Checked
+
+- `kustomize build` (v5.7.1) renders 14 objects; `kubeconform -strict` against Kubernetes 1.37.0 and the pinned CRD
+  catalog (the same command as `terraform-pr.yml`): 14 valid, 0 invalid;
+- the CI copy and pin checks, run locally: both pass;
+- not yet: a real sync (phase H). Watch there: the bootstrap Job's log (no error, exit code 0), the migrate Job, two API pods on two different nodes, `/readyz` green.
+
+### The code, with its comments
+
+`k8s/apps/timeledger/kustomization.yaml`
+
+```yaml
+# Timeledger on the platform: everything of the app that runs in the cluster. Argo CD deploys this folder
+# (the platform's ApplicationSet: k8s/apps/<folder> -> Application and namespace "timeledger").
+# NOT here, on purpose: the namespace (Argo CD creates it), anything cluster-wide (the External Secrets operator and
+# the ClusterSecretStore: terraform/app), and any value that changes per build or holds the account id (the
+# database's address, the user pool: they come from Secrets Manager).
+#
+# The order of a sync (argocd.argoproj.io/sync-wave, lowest first; Argo CD waits until a wave is healthy):
+#   -3  the ServiceAccounts, the ExternalSecrets (-> one Secret per process), the ConfigMaps (RDS CA, bootstrap.sql)
+#   -2  the bootstrap Job (a Sync hook): the two roles and the schema, as the RDS master user
+#   -1  the migrate Job (a Sync hook): Flyway, as the owner role
+#    0  everything else: the API (Deployment, Service, HTTPRoute, HPA, PodDisruptionBudget)
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# On every object, for kubectl get -l. Not on the selectors: a Deployment's selector cannot be changed later.
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: timeledger
+    includeSelectors: false
+resources:
+  - serviceaccounts.yaml
+  - externalsecrets.yaml
+  - bootstrap-job.yaml
+  - migrate-job.yaml
+  - api-deployment.yaml
+  - api-service.yaml
+  - api-httproute.yaml
+  - api-hpa.yaml
+  - api-pdb.yaml
+configMapGenerator:
+  # The RDS certificate authorities of eu-west-1 (public certificates, no secret): every process checks the
+  # database's certificate against them (TIMELEDGER_DB_SSLROOTCERT, PGSSLROOTCERT: verify-full).
+  # Not in the image: the app's image knows nothing about AWS.
+  # Source: https://truststore.pki.rds.amazonaws.com/eu-west-1/eu-west-1-bundle.pem (the same file as in Feedback Insights)
+  # A fixed name (no content hash): the one-off commands (create-tenant, add-member: k8s/jobs, phase H) mount it
+  # too, and they cannot know a hash. A new bundle (rare) then needs a restart: kubectl -n timeledger rollout restart deploy/api.
+  - name: rds-ca
+    files:
+      - rds-ca/eu-west-1-bundle.pem
+    options:
+      disableNameSuffixHash: true
+      annotations:
+        argocd.argoproj.io/sync-wave: "-3"
+  # bootstrap.sql, for the bootstrap Job. A COPY of apps/api/db/bootstrap.sql: Kustomize reads files only inside
+  # this folder (Argo CD keeps its default load restrictor). CI fails if the two differ (app-ci.yml, app-lint).
+  - name: bootstrap-sql
+    files:
+      - bootstrap/bootstrap.sql
+    options:
+      annotations:
+        argocd.argoproj.io/sync-wave: "-3"
+# bootstrap-sql keeps the content hash in its name (the default): a changed script is a new ConfigMap, never an
+# old one that a running Job still reads.
+#
+# The one image of the app: the API and the migration, each with its own command.
+# GHCR, not ECR: an ECR address starts with the account id, and this repository is public.
+# newTag: the commit SHA the image was built from; the deploy workflow writes it here (phase F). Until the first
+# build there is no image: the migrate Job and the pods wait in ImagePullBackOff.
+images:
+  - name: api
+    newName: ghcr.io/szino/timeledger-cloud-native/api
+    newTag: not-built-yet
+```
+
+`k8s/apps/timeledger/bootstrap-job.yaml`
+
+```yaml
+# The two database roles and the schema (apps/api/db/bootstrap.sql), as the RDS master user, on EVERY sync:
+# an Argo CD Sync hook in wave -2, before the migration (-1). The script is safe to run again: a role that exists
+# only gets its password from the secret again, so a rotation (db_password_version in terraform/app) takes effect
+# here. It needs no superuser: RDS's master user only has CREATEROLE (notes, phase C1: the trap).
+# Not a PreSync hook: PreSync runs before every resource of the sync, so on the first sync the Secret "bootstrap"
+# (made by an ExternalSecret in wave -3) would not exist yet. In the Sync phase the waves are kept.
+#
+# psql from the official PostgreSQL image, the same pin as apps/compose.yaml (CI checks they agree). Dependabot
+# does not read Kubernetes manifests: when the compose pin moves, this one moves with it.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: bootstrap
+  annotations:
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/sync-wave: "-2"
+    # The previous run's Job is deleted when the next sync creates a new one: its logs stay until then.
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 2 # three tries: a database that is still starting gets a second chance
+  activeDeadlineSeconds: 300 # the script takes a second; 5 minutes means something is wrong (network, password)
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: bootstrap
+    spec:
+      serviceAccountName: jobs
+      automountServiceAccountToken: false
+      restartPolicy: Never # a failed try is a new pod (its logs stay): backoffLimit counts them
+      nodeSelector:
+        node-role: apps
+      securityContext:
+        runAsNonRoot: true # (restricted)
+        runAsUser: 999 # the image's own "postgres" user: psql needs no root
+        runAsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault # (restricted)
+      containers:
+        - name: bootstrap
+          image: postgres:18.7@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+          # Not the image's entrypoint (that starts a server): psql only. ON_ERROR_STOP: the first error fails the Job.
+          command:
+            ["psql", "-v", "ON_ERROR_STOP=1", "-f", "/bootstrap/bootstrap.sql"]
+          # PGHOST, PGPORT, PGDATABASE, PGSSLROOTCERT, PGUSER, PGPASSWORD (psql reads them) and the two roles'
+          # names and passwords (bootstrap.sql reads them with \getenv): externalsecrets.yaml, "bootstrap".
+          envFrom:
+            - secretRef:
+                name: bootstrap
+          env:
+            - name: PGSSLMODE # TLS, the certificate AND the host name checked against the RDS CA bundle
+              value: verify-full
+            - name: PGAPPNAME # shown in pg_stat_activity: who is connected
+              value: timeledger-bootstrap
+            - name: HOME # psql looks for ~/.psqlrc; the root filesystem is read-only, /tmp is writable
+              value: /tmp
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false # (restricted)
+            capabilities:
+              drop: ["ALL"] # (restricted)
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: bootstrap-sql
+              mountPath: /bootstrap
+              readOnly: true
+            - name: rds-ca
+              mountPath: /etc/timeledger/rds-ca # the path in TIMELEDGER_DB_SSLROOTCERT (terraform/app/secrets.tf)
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: bootstrap-sql
+          configMap:
+            name: bootstrap-sql # kustomization.yaml adds the content hash to this name
+        - name: rds-ca
+          configMap:
+            name: rds-ca
+```
+
+`k8s/apps/timeledger/migrate-job.yaml`
+
+```yaml
+# The schema (Flyway, inside the app's image: the "migrate" command), as the owner role, on EVERY sync, before the
+# new code runs: an Argo CD Sync hook in wave -1, after the bootstrap (-2), before the API (0).
+# Safe to run every time and beside the old pods: Flyway takes a lock, a schema at the newest version is left alone,
+# and the migrations stay backward compatible (expand/contract: the app's rule).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate
+  annotations:
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/sync-wave: "-1"
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 600 # a stuck lock or a wrong password gives up after 10 minutes
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: migrate
+    spec:
+      serviceAccountName: jobs
+      automountServiceAccountToken: false
+      restartPolicy: Never
+      nodeSelector:
+        node-role: apps
+      securityContext:
+        runAsNonRoot: true # (restricted) the image's user is 10001
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault # (restricted)
+      containers:
+        - name: migrate
+          image: api # a name only: kustomization.yaml (images) puts the GHCR address and the tag here
+          args: ["migrate"] # the image's entrypoint is the app; the command picks the part
+          # The database's address, the owner role, the app role's NAME (the migrations grant it rights):
+          # externalsecrets.yaml, "migrate". Never the app role's password.
+          envFrom:
+            - secretRef:
+                name: migrate
+          resources:
+            requests:
+              cpu: 250m # a JVM start; it exits when done
+              memory: 512Mi
+            limits:
+              memory: 768Mi # the API's limit: the same JVM settings
+          securityContext:
+            allowPrivilegeEscalation: false # (restricted)
+            capabilities:
+              drop: ["ALL"] # (restricted)
+            readOnlyRootFilesystem: true # the image is built for it: writable /tmp only
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: rds-ca
+              mountPath: /etc/timeledger/rds-ca
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: rds-ca
+          configMap:
+            name: rds-ca
+```
+
+`k8s/apps/timeledger/api-deployment.yaml`
+
+```yaml
+# The API (Spring Boot: the app on :8080, health and metrics on :8081). The namespace enforces the "restricted" pod
+# security standard (the platform's ApplicationSet labels it): every field it asks for is marked (restricted).
+# The numbers come from the app's own measurements (its docs/before-the-platform.md, A1b and A9).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  labels:
+    app.kubernetes.io/name: api
+spec:
+  # No replicas: the HPA (api-hpa.yaml) owns the number. With a value here, Argo CD and the HPA would overwrite
+  # each other on every sync (the template's rule, k8s/apps/README.md).
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: api
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # A new pod first, then an old one goes: an old, warm pod serves until the new one is ready (a new JVM is
+      # slow for its first minute: the cold start, A8/A9).
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: api
+    spec:
+      serviceAccountName: api # no AWS role
+      automountServiceAccountToken: false # the app never talks to the Kubernetes API
+      # The Karpenter nodes: the two system nodes are full (the platform's rule).
+      nodeSelector:
+        node-role: apps
+      topologySpreadConstraints:
+        # Over the nodes: two nodes may differ by at most one API pod, so a spot interruption takes at most about
+        # half of them, never all.
+        # minDomains: 2: the scheduler counts only the nodes that EXIST; with one apps node both pods would stack on
+        # it. With fewer than 2 nodes the second pod waits and Karpenter starts a second node. The template's open
+        # point: checked live in phase H (two API pods on two different nodes from the first sync).
+        - maxSkew: 1
+          minDomains: 2
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: api
+          matchLabelKeys:
+            - pod-template-hash # during a rollout, only the pods of the same version count
+        # Over the zones when possible: a preference, not a rule.
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: api
+          matchLabelKeys:
+            - pod-template-hash
+      # preStop 5 s, then SIGTERM: the app finishes the requests in flight within 25 s (the platform contract).
+      # 5 + 25 = 30, so 35: a margin before the SIGKILL. (The app's list says 30: that was without the preStop.)
+      terminationGracePeriodSeconds: 35
+      securityContext:
+        runAsNonRoot: true # (restricted) the image's user is 10001
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault # (restricted) the container runtime's default system call filter
+      containers:
+        - name: api
+          image: api # a name only: kustomization.yaml (images) puts the GHCR address and the tag here
+          args: ["api"]
+          ports:
+            - name: http
+              containerPort: 8080 # the API: behind the Service, Envoy and CloudFront
+            - name: management
+              containerPort: 8081 # /healthz, /readyz, /metrics: only the kubelet and Prometheus, never the Service
+          # The database, the app role, the identity provider, the trusted proxies: externalsecrets.yaml, "api".
+          envFrom:
+            - secretRef:
+                name: api
+          resources:
+            requests: # what the scheduler reserves, and the base of the HPA's percentage
+              cpu: 500m
+              memory: 768Mi
+            limits: # a memory limit (288 MiB was the highest under load: 38 %), NO CPU limit: a starting JVM uses
+              memory: 768Mi # the node's spare CPU for its JIT compilers, and a limit would only slow the cold start
+          # Started = the process answers /healthz. 2 s x 20 = 40 s: twice the worst start at half a CPU (18.0 s).
+          # Until it succeeds, the other two probes wait: a slow start is not a restart.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: management
+            periodSeconds: 2
+            failureThreshold: 20
+          # Alive = the process answers. /healthz never touches the database: a database outage does not restart
+          # every pod at once.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: management
+            periodSeconds: 10
+            failureThreshold: 3
+          # Ready = can answer correctly: /readyz checks the database (not the identity provider: its outage gives
+          # 401s, not a pod out of service). Not ready -> no traffic from Envoy, no restart.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: management
+            periodSeconds: 5
+            failureThreshold: 3
+          lifecycle:
+            # A few seconds for Envoy to remove the pod from its endpoints before the app stops accepting.
+            preStop:
+              sleep:
+                seconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false # (restricted)
+            capabilities:
+              drop: ["ALL"] # (restricted) no Linux capabilities at all
+            readOnlyRootFilesystem: true # the image is built for it: writable /tmp only (A1b)
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: rds-ca
+              mountPath: /etc/timeledger/rds-ca # the path in TIMELEDGER_DB_SSLROOTCERT
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: rds-ca
+          configMap:
+            name: rds-ca
+```
+
+`k8s/apps/timeledger/api-hpa.yaml`
+
+```yaml
+# The API's number of pods: from 2 to 6, on CPU.
+# 2, not 1: a new pod always joins a warm one and never carries the traffic alone (the cold start, A8/A9), and one
+# pod may go away while the other answers. 6: the app's contract, and 6 x 5 connections fit db.t4g.micro.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: api
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: api
+  minReplicas: 2
+  maxReplicas: 6 # db_pool_size 5 x 6 + migrate + an administrator stays under the database's max_connections
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70 # of the request (500m): above 350m on average, one more pod
+  # A starting JVM uses much CPU for its JIT compilers: that is not load. Kubernetes already ignores a new pod's CPU
+  # for its first 5 minutes (the controller's CPU initialization period, kept at its default); the window below keeps
+  # warm pods after a short dip, so the HPA does not remove them and start cold ones again.
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 600 # 10 minutes of low load before a pod goes
+```
+
+`k8s/apps/timeledger/externalsecrets.yaml`: the header and the first of the three (the other two follow the same
+shape with their own keys)
+
+```yaml
+# The app's secrets, from AWS Secrets Manager into one Kubernetes Secret PER PROCESS, with only the keys that
+# process needs (apps/api/README.md: "give each process only its own"). The API never gets the owner's or the
+# master's password; the migration never gets the app role's password.
+# The store (ClusterSecretStore aws-secrets-manager) and its AWS rights are Terraform's (terraform/app): here only
+# WHICH secret and key, by their fixed names. No ARN, no account id: this file is in a public repository.
+# data: one entry per key (secretKey: the name in the Kubernetes Secret, and with envFrom the environment variable).
+# refreshInterval: a changed value reaches the Kubernetes Secret within an hour. Pods read their environment only at
+# start: after a rotation, restart the API (kubectl -n timeledger rollout restart deploy/api); the Jobs read it at
+# the next sync.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: bootstrap
+  annotations:
+    argocd.argoproj.io/sync-wave: "-3"
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: aws-secrets-manager
+  target:
+    name: bootstrap # psql's own PG* names + the two roles' names and passwords: only the bootstrap Job
+    creationPolicy: Owner # the Secret belongs to this ExternalSecret: deleted with it
+  data:
+    - secretKey: PGHOST
+      remoteRef:
+        key: timeledger/config
+        property: TIMELEDGER_DB_HOST
+    - secretKey: PGPORT
+      remoteRef:
+        key: timeledger/config
+        property: TIMELEDGER_DB_PORT
+    - secretKey: PGDATABASE
+      remoteRef:
+        key: timeledger/config
+        property: TIMELEDGER_DB_NAME
+    - secretKey: PGSSLROOTCERT
+      remoteRef:
+        key: timeledger/config
+        property: TIMELEDGER_DB_SSLROOTCERT
+    - secretKey: PGUSER
+      remoteRef:
+        key: timeledger/db-admin
+        property: PGUSER
+    - secretKey: PGPASSWORD
+      remoteRef:
+        key: timeledger/db-admin
+        property: PGPASSWORD
+    - secretKey: TIMELEDGER_DB_OWNER_USER
+      remoteRef:
+        key: timeledger/db-owner
+        property: TIMELEDGER_DB_OWNER_USER
+    - secretKey: TIMELEDGER_DB_OWNER_PASSWORD
+      remoteRef:
+        key: timeledger/db-owner
+        property: TIMELEDGER_DB_OWNER_PASSWORD
+    - secretKey: TIMELEDGER_DB_USER
+      remoteRef:
+        key: timeledger/db-app
+        property: TIMELEDGER_DB_USER
+    - secretKey: TIMELEDGER_DB_PASSWORD
+      remoteRef:
+        key: timeledger/db-app
+        property: TIMELEDGER_DB_PASSWORD
+```

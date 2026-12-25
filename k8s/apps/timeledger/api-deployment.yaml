@@ -1,0 +1,132 @@
+# The API (Spring Boot: the app on :8080, health and metrics on :8081). The namespace enforces the "restricted" pod
+# security standard (the platform's ApplicationSet labels it): every field it asks for is marked (restricted).
+# The numbers come from the app's own measurements (its docs/before-the-platform.md, A1b and A9).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  labels:
+    app.kubernetes.io/name: api
+spec:
+  # No replicas: the HPA (api-hpa.yaml) owns the number. With a value here, Argo CD and the HPA would overwrite
+  # each other on every sync (the template's rule, k8s/apps/README.md).
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: api
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # A new pod first, then an old one goes: an old, warm pod serves until the new one is ready (a new JVM is
+      # slow for its first minute: the cold start, A8/A9).
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: api
+    spec:
+      serviceAccountName: api # no AWS role
+      automountServiceAccountToken: false # the app never talks to the Kubernetes API
+      # The Karpenter nodes: the two system nodes are full (the platform's rule).
+      nodeSelector:
+        node-role: apps
+      topologySpreadConstraints:
+        # Over the nodes: two nodes may differ by at most one API pod, so a spot interruption takes at most about
+        # half of them, never all.
+        # minDomains: 2: the scheduler counts only the nodes that EXIST; with one apps node both pods would stack on
+        # it. With fewer than 2 nodes the second pod waits and Karpenter starts a second node. The template's open
+        # point: checked live in phase H (two API pods on two different nodes from the first sync).
+        - maxSkew: 1
+          minDomains: 2
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: api
+          matchLabelKeys:
+            - pod-template-hash # during a rollout, only the pods of the same version count
+        # Over the zones when possible: a preference, not a rule.
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: api
+          matchLabelKeys:
+            - pod-template-hash
+      # preStop 5 s, then SIGTERM: the app finishes the requests in flight within 25 s (the platform contract).
+      # 5 + 25 = 30, so 35: a margin before the SIGKILL. (The app's list says 30: that was without the preStop.)
+      terminationGracePeriodSeconds: 35
+      securityContext:
+        runAsNonRoot: true # (restricted) the image's user is 10001
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault # (restricted) the container runtime's default system call filter
+      containers:
+        - name: api
+          image: api # a name only: kustomization.yaml (images) puts the GHCR address and the tag here
+          args: ["api"]
+          ports:
+            - name: http
+              containerPort: 8080 # the API: behind the Service, Envoy and CloudFront
+            - name: management
+              containerPort: 8081 # /healthz, /readyz, /metrics: only the kubelet and Prometheus, never the Service
+          # The database, the app role, the identity provider, the trusted proxies: externalsecrets.yaml, "api".
+          envFrom:
+            - secretRef:
+                name: api
+          resources:
+            requests: # what the scheduler reserves, and the base of the HPA's percentage
+              cpu: 500m
+              memory: 768Mi
+            limits: # a memory limit (288 MiB was the highest under load: 38 %), NO CPU limit: a starting JVM uses
+              memory: 768Mi # the node's spare CPU for its JIT compilers, and a limit would only slow the cold start
+          # Started = the process answers /healthz. 2 s x 20 = 40 s: twice the worst start at half a CPU (18.0 s).
+          # Until it succeeds, the other two probes wait: a slow start is not a restart.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: management
+            periodSeconds: 2
+            failureThreshold: 20
+          # Alive = the process answers. /healthz never touches the database: a database outage does not restart
+          # every pod at once.
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: management
+            periodSeconds: 10
+            failureThreshold: 3
+          # Ready = can answer correctly: /readyz checks the database (not the identity provider: its outage gives
+          # 401s, not a pod out of service). Not ready -> no traffic from Envoy, no restart.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: management
+            periodSeconds: 5
+            failureThreshold: 3
+          lifecycle:
+            # A few seconds for Envoy to remove the pod from its endpoints before the app stops accepting.
+            preStop:
+              sleep:
+                seconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false # (restricted)
+            capabilities:
+              drop: ["ALL"] # (restricted) no Linux capabilities at all
+            readOnlyRootFilesystem: true # the image is built for it: writable /tmp only (A1b)
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: rds-ca
+              mountPath: /etc/timeledger/rds-ca # the path in TIMELEDGER_DB_SSLROOTCERT
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: rds-ca
+          configMap:
+            name: rds-ca

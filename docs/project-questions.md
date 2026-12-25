@@ -13,6 +13,7 @@ wrong, a line "**The trap**" says what it missed. The notes of each phase are in
 4. [Phase C1: the database and its secrets](#4-phase-c1-the-database-and-its-secrets)
 5. [Phase C2: sign-in and the frontend](#5-phase-c2-sign-in-and-the-frontend)
 6. [Phase D: the scripts know the app root](#6-phase-d-the-scripts-know-the-app-root)
+7. [Phase E: the manifests](#7-phase-e-the-manifests)
 
 ## 1. Phase 0: the repository
 
@@ -271,5 +272,64 @@ the first second, while nothing costs money yet.
 The tfvars must exist for the root to be applied anyway; its presence says "this repository has a configured app". A
 flag would be a second thing to keep in step with it. The template's scripts stay usable for a platform-only build:
 without the file they behave as before.
+
+</details>
+
+## 7. Phase E: the manifests
+
+Notes: "Phase E: the manifests (what Argo CD deploys)"
+
+**7.1** The bootstrap and migrate Jobs are Sync hooks in waves -2 and -1. Why not PreSync hooks, which sound made
+for "before the app"?
+
+<details><summary>Answer</summary>
+
+A PreSync hook runs before EVERY normal resource of the sync, the waves do not count across phases. On the first
+sync the Secrets (ExternalSecrets in wave -3) would not exist yet, and the Jobs would wait for them for ever. In the
+Sync phase the waves are kept: -3 the Secrets, -2 bootstrap, -1 migrate, 0 the API, each only after the one before
+is healthy.
+
+</details>
+
+**7.2** Why three ExternalSecrets with every key listed, instead of one `dataFrom.extract` per secret?
+
+<details><summary>Answer</summary>
+
+Each process gets only what it needs: the API never sees the owner's or the master's password, the migration never
+sees the app role's password. A hole in the API then gives away only what the API can do anyway, and row-level
+security still holds. The price is a longer file: every key is written once.
+
+**The trap:** `envFrom` with a whole Secret looks harmless because "the app ignores the keys it does not read". The
+keys are still in the process's environment, in `/proc`, and in any crash dump.
+
+</details>
+
+**7.3** The API's management port (8081) has no Service. How do the probes and Prometheus reach it?
+
+<details><summary>Answer</summary>
+
+The kubelet calls the pod's IP and port directly for the probes, and a PodMonitor (phase G) tells Prometheus to
+scrape the pods themselves. A Service is only for traffic that should reach the pods through one name; without one,
+no HTTPRoute can point at `/metrics` or `/healthz`, even by mistake.
+
+</details>
+
+**7.4** Why `terminationGracePeriodSeconds: 35` when the app needs 25 seconds after SIGTERM?
+
+<details><summary>Answer</summary>
+
+The preStop hook runs first (5 seconds, so Envoy stops sending new requests), and SIGTERM comes only after it. The
+grace period counts from the start of the preStop: 5 + 25 = 30, so 30 would leave no margin before the SIGKILL. 35
+gives five seconds.
+
+</details>
+
+**7.5** `bootstrap.sql` is copied into `k8s/apps/timeledger/`. What stops the copy from drifting?
+
+<details><summary>Answer</summary>
+
+A step in `app-ci.yml` compares the two files byte by byte (`cmp`) and fails the pull request if they differ; it
+compares the PostgreSQL image pin of the Job with the compose file the same way. A copy without a check is a bug
+waiting to happen; a copy with one is a deliberate trade for Kustomize's "files only from this folder" rule.
 
 </details>

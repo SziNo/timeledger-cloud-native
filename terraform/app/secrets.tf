@@ -17,9 +17,9 @@ locals {
   db_owner_role = "timeledger_owner"
   db_app_role   = "timeledger_app"
 
-  # Where the pods find the RDS CA bundle (phase E mounts it there from a ConfigMap): the API and the Jobs
-  # check the database's certificate against it (verify-full).
-  rds_ca_path = "/etc/timeledger/rds-ca/global-bundle.pem"
+  # Where the pods find the RDS CA bundle (k8s/apps/timeledger mounts it there from a ConfigMap): the API and the
+  # Jobs check the database's certificate against it (verify-full). The eu-west-1 bundle: the region's CAs only.
+  rds_ca_path = "/etc/timeledger/rds-ca/eu-west-1-bundle.pem"
 }
 
 # The three passwords: generated in the apply, forgotten right after it ("ephemeral").

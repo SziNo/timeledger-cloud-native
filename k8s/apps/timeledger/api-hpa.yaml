@@ -1,0 +1,27 @@
+# The API's number of pods: from 2 to 6, on CPU.
+# 2, not 1: a new pod always joins a warm one and never carries the traffic alone (the cold start, A8/A9), and one
+# pod may go away while the other answers. 6: the app's contract, and 6 x 5 connections fit db.t4g.micro.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: api
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: api
+  minReplicas: 2
+  maxReplicas: 6 # db_pool_size 5 x 6 + migrate + an administrator stays under the database's max_connections
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70 # of the request (500m): above 350m on average, one more pod
+  # A starting JVM uses much CPU for its JIT compilers: that is not load. Kubernetes already ignores a new pod's CPU
+  # for its first 5 minutes (the controller's CPU initialization period, kept at its default); the window below keeps
+  # warm pods after a short dip, so the HPA does not remove them and start cold ones again.
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 600 # 10 minutes of low load before a pod goes

@@ -1,0 +1,85 @@
+# The two database roles and the schema (apps/api/db/bootstrap.sql), as the RDS master user, on EVERY sync:
+# an Argo CD Sync hook in wave -2, before the migration (-1). The script is safe to run again: a role that exists
+# only gets its password from the secret again, so a rotation (db_password_version in terraform/app) takes effect
+# here. It needs no superuser: RDS's master user only has CREATEROLE (notes, phase C1: the trap).
+# Not a PreSync hook: PreSync runs before every resource of the sync, so on the first sync the Secret "bootstrap"
+# (made by an ExternalSecret in wave -3) would not exist yet. In the Sync phase the waves are kept.
+#
+# psql from the official PostgreSQL image, the same pin as apps/compose.yaml (CI checks they agree). Dependabot
+# does not read Kubernetes manifests: when the compose pin moves, this one moves with it.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: bootstrap
+  annotations:
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/sync-wave: "-2"
+    # The previous run's Job is deleted when the next sync creates a new one: its logs stay until then.
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 2 # three tries: a database that is still starting gets a second chance
+  activeDeadlineSeconds: 300 # the script takes a second; 5 minutes means something is wrong (network, password)
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: bootstrap
+    spec:
+      serviceAccountName: jobs
+      automountServiceAccountToken: false
+      restartPolicy: Never # a failed try is a new pod (its logs stay): backoffLimit counts them
+      nodeSelector:
+        node-role: apps
+      securityContext:
+        runAsNonRoot: true # (restricted)
+        runAsUser: 999 # the image's own "postgres" user: psql needs no root
+        runAsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault # (restricted)
+      containers:
+        - name: bootstrap
+          image: postgres:18.7@sha256:5bf055c7e002b432aea71501b03b09c53097f68e4456a87529efb48637fae579
+          # Not the image's entrypoint (that starts a server): psql only. ON_ERROR_STOP: the first error fails the Job.
+          command:
+            ["psql", "-v", "ON_ERROR_STOP=1", "-f", "/bootstrap/bootstrap.sql"]
+          # PGHOST, PGPORT, PGDATABASE, PGSSLROOTCERT, PGUSER, PGPASSWORD (psql reads them) and the two roles'
+          # names and passwords (bootstrap.sql reads them with \getenv): externalsecrets.yaml, "bootstrap".
+          envFrom:
+            - secretRef:
+                name: bootstrap
+          env:
+            - name: PGSSLMODE # TLS, the certificate AND the host name checked against the RDS CA bundle
+              value: verify-full
+            - name: PGAPPNAME # shown in pg_stat_activity: who is connected
+              value: timeledger-bootstrap
+            - name: HOME # psql looks for ~/.psqlrc; the root filesystem is read-only, /tmp is writable
+              value: /tmp
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false # (restricted)
+            capabilities:
+              drop: ["ALL"] # (restricted)
+            readOnlyRootFilesystem: true
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: bootstrap-sql
+              mountPath: /bootstrap
+              readOnly: true
+            - name: rds-ca
+              mountPath: /etc/timeledger/rds-ca # the path in TIMELEDGER_DB_SSLROOTCERT (terraform/app/secrets.tf)
+              readOnly: true
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: bootstrap-sql
+          configMap:
+            name: bootstrap-sql # kustomization.yaml adds the content hash to this name
+        - name: rds-ca
+          configMap:
+            name: rds-ca
