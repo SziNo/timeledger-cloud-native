@@ -108,3 +108,57 @@ code, so that each later phase starts from it:
 
 The jobs themselves (Maven, Testcontainers, the image, the browser tests) run on GitHub's runners in this pull
 request: the same commands as in the app repository, so the first run here is the check that nothing was lost.
+
+---
+
+## Phase B: the settings (tfvars), the repository settings, the cost
+
+### What was done
+
+- **The four tfvars** (`bootstrap`, `account`, `infra`, `platform`) were copied from the Feedback Insights project and
+  changed with `sed`: `feedback-insights` → `timeledger` everywhere (project, cluster name, state bucket, the GitOps
+  repository URL), and the OIDC subject prefix got this repository's id. The files are git-ignored: they hold the
+  account id, the IP address allowed to reach the cluster's API and an e-mail address.
+- **The versions** (Kubernetes, the charts, the node image) were compared with the template's `*.tfvars.example`:
+  the same, so nothing older comes up than the template expects.
+- **`scripts/github-setup.sh`** ran twice: in phase A without tfvars (the ruleset with the 9 required checks, the
+  security features, the `production` environment), now again for the repository variables `AWS_REGION` and
+  `PROJECT_NAME`. The merge settings (squash only, the branch deleted after the merge, auto-merge) were set by hand
+  with `gh repo edit`: the template's script does not set them yet (a note for the next template round).
+
+### Why: what differs from Feedback Insights, on purpose
+
+| Setting                                      | Here                     | Feedback Insights | Why                                                                                                                                                                  |
+| -------------------------------------------- | ------------------------ | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ecr_repositories`                           | `[]`                     | `["api"]`         | the images go to GHCR, so no ECR is needed. It also tests the template's change from the second project: with no repositories, the CI role gets no `ecr-push` policy |
+| `gitops.extra_denied_namespaces`             | `["external-secrets"]`   | (did not exist)   | the External Secrets operator is installed by this project's Terraform: no app folder may deploy into its namespace. Tests the new field                             |
+| `enable_cost_ai_summary`, `bedrock_model_id` | `true`, Amazon Nova Lite | `false`           | tests the template's tighter Bedrock policy (the model only through the inference profile) live. Nova needs no use case form; the cost is cents                      |
+
+The rest is the same as in Feedback Insights: two zones with one shared NAT (cheaper, a lab), GitOps and
+observability on, Karpenter with spot nodes, an **internal** NLB for the Gateway (CloudFront reaches it through a VPC
+origin, as in Feedback Insights: no public IPv4 address on the load balancer).
+
+### What the template's open points get from this project
+
+The template's notes list what was changed after the second project but not yet seen live. This project's live run
+shows them: `ecr_repositories = []` with a real apply, `extra_denied_namespaces` in the AppProject, the AI cost
+summary's new Bedrock policy, and later (phase E, the manifests) Karpenter starting a second node for `minDomains: 2`.
+
+### The cost, before anything is built
+
+`./scripts/cost-estimate.sh --app-nodes 2` (two spot nodes for the API and the web edge):
+
+| Part                                            | USD per hour |
+| ----------------------------------------------- | -----------: |
+| EKS control plane                               |        0.100 |
+| system nodes: 2 x t3.medium + disks             |        0.097 |
+| Gateway: internal NLB                           |        0.025 |
+| NAT gateway: 1 (+ its public IPv4)              |        0.053 |
+| Karpenter: 2 spot nodes (observability, GitOps) |        0.074 |
+| observability volumes: 20 GB gp3                |        0.002 |
+| the apps: 2 spot nodes                          |        0.074 |
+| **total while it runs**                         |    **0.425** |
+
+Left running for a day it would be 10.20 USD; once per build, the images through the NAT add 0.19 to 0.43 USD. The
+estimate does not yet count what this project adds in phase C (RDS PostgreSQL, Cognito, CloudFront, S3, Secrets
+Manager): phase C adds those lines. Nothing is built until the live test; everything is torn down after it.
