@@ -15,6 +15,7 @@ wrong, a line "**The trap**" says what it missed. The notes of each phase are in
 6. [Phase D: the scripts know the app root](#6-phase-d-the-scripts-know-the-app-root)
 7. [Phase E: the manifests](#7-phase-e-the-manifests)
 8. [Phase F: the deploy](#8-phase-f-the-deploy)
+9. [Phase G: observability](#9-phase-g-observability)
 
 ## 1. Phase 0: the repository
 
@@ -389,5 +390,52 @@ its files, and one that still has the old `index.html` keeps working until the v
 A required check that passes by luck is noise: next time a real failure looks the same, and people learn to click
 "re-run" without reading. The cause was in the job's design (every schema downloaded on every run), so the fix is
 there: a cache between runs, and a retry only for download errors. A real validation error still fails at once.
+
+</details>
+
+## 9. Phase G: observability
+
+Notes: "Phase G: observability, the one-off Jobs, the live test's checklist"
+
+**9.1** Why is the tenant not a label on the API's metrics, when "requests per tenant" is a panel on the dashboard?
+
+<details><summary>Answer</summary>
+
+Every label value makes new time series: a `tenant` label times every route and status would grow with every
+customer, and Prometheus pays for each series in memory. The request log already has the tenant's id, so Loki counts
+it there, only when someone looks.
+
+**The trap:** "a label is free, it is just a field". In Prometheus a label is a new series; in a log it is just a field.
+
+</details>
+
+**9.2** The 401 alert needs at least 0.1 requests per second besides "more than half are 401". Why?
+
+<details><summary>Answer</summary>
+
+A ratio alone is wrong at low traffic: one browser with an expired token at night is 100 % 401. The floor makes it
+fire only when many requests fail, which is what a broken identity provider (keys unreachable, a wrong client id)
+looks like.
+
+</details>
+
+**9.3** Why is there no per-tenant rate limit, when the frontend already handles a `429`?
+
+<details><summary>Answer</summary>
+
+A per-tenant limit at the gateway needs the tenant from the token and a shared counter across Envoy's replicas:
+Envoy Gateway's global rate limit with a Redis, a platform feature. A local limit cannot count per tenant, WAF counts
+per IP, and a limit in the app is the thing the app left to the platform. So it is on the template's list, the
+dashboard shows requests per tenant meanwhile, and the README says plainly that no limit is in place.
+
+</details>
+
+**9.4** The `add-member` Job's e-mail address comes from a ConfigMap made by hand. Why not write it in the Job?
+
+<details><summary>Answer</summary>
+
+This repository is public: an e-mail address in git is personal data published for ever (git history keeps it even
+after a delete). The ConfigMap lives only in the lab's cluster and goes with the teardown. Kubernetes puts
+`$(MEMBER_EMAIL)` into the argument itself, so no shell is needed in the container.
 
 </details>

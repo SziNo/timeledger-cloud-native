@@ -1,0 +1,530 @@
+{
+  "title": "Timeledger",
+  "uid": "timeledger",
+  "tags": ["timeledger"],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": {
+    "from": "now-3h",
+    "to": "now"
+  },
+  "editable": true,
+  "description": "The app on the platform: the API's traffic and answer times, the pods and the scaling, the JVM, the database connections, the requests per tenant, the logs. Source: k8s/apps/timeledger/dashboards/timeledger.json (edit in Grafana, export, save there).",
+  "templating": {
+    "list": [
+      {
+        "name": "prometheus",
+        "label": "Prometheus",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {},
+        "hide": 0
+      },
+      {
+        "name": "loki",
+        "label": "Loki",
+        "type": "datasource",
+        "query": "loki",
+        "current": {},
+        "hide": 0
+      }
+    ]
+  },
+  "panels": [
+    {
+      "type": "stat",
+      "title": "Requests per second (5m)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 0
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(http_server_requests_seconds_count{namespace=\"timeledger\", uri=~\"/api.*\"}[5m])) or vector(0)"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        }
+      },
+      "id": 1
+    },
+    {
+      "type": "stat",
+      "title": "5xx share (5m)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 6,
+        "y": 0
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(sum(rate(http_server_requests_seconds_count{namespace=\"timeledger\", uri=~\"/api.*\", status=~\"5..\"}[5m])) or vector(0)) / clamp_min(sum(rate(http_server_requests_seconds_count{namespace=\"timeledger\", uri=~\"/api.*\"}[5m])), 1e-9)"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit"
+        }
+      },
+      "id": 2
+    },
+    {
+      "type": "stat",
+      "title": "Mean answer time (5m)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 12,
+        "y": 0
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(rate(http_server_requests_seconds_sum{namespace=\"timeledger\", uri=~\"/api.*\"}[5m])) / clamp_min(sum(rate(http_server_requests_seconds_count{namespace=\"timeledger\", uri=~\"/api.*\"}[5m])), 1e-9)"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        }
+      },
+      "id": 3
+    },
+    {
+      "type": "stat",
+      "title": "API pods ready",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 18,
+        "y": 0
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(kube_deployment_status_replicas_available{namespace=\"timeledger\", deployment=\"api\"})"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": ["lastNotNull"]
+        }
+      },
+      "fieldConfig": {
+        "defaults": {}
+      },
+      "description": "The HPA keeps 2 to 6. Below 2 for 15 minutes: an alert.",
+      "id": 4
+    },
+    {
+      "type": "row",
+      "title": "The API",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 4
+      },
+      "panels": [],
+      "id": 5
+    },
+    {
+      "type": "timeseries",
+      "title": "Requests per second, by status",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (status) (rate(http_server_requests_seconds_count{namespace=\"timeledger\", uri=~\"/api.*\"}[5m]))",
+          "legendFormat": "{{status}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        }
+      },
+      "id": 6
+    },
+    {
+      "type": "timeseries",
+      "title": "Mean answer time, by route",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 5
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (uri) (rate(http_server_requests_seconds_sum{namespace=\"timeledger\", uri=~\"/api.*\"}[5m])) / clamp_min(sum by (uri) (rate(http_server_requests_seconds_count{namespace=\"timeledger\", uri=~\"/api.*\"}[5m])), 1e-9)",
+          "legendFormat": "{{uri}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        }
+      },
+      "description": "The app records no latency histogram: the mean per route (_sum / _count), and the slowest single request in the panel below.",
+      "id": 7
+    },
+    {
+      "type": "timeseries",
+      "title": "Slowest request, by route (max)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 13
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (uri) (http_server_requests_seconds_max{namespace=\"timeledger\", uri=~\"/api.*\"})",
+          "legendFormat": "{{uri}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s"
+        }
+      },
+      "description": "The slowest request of the last few minutes per route (Micrometer keeps the max for a short window).",
+      "id": 8
+    },
+    {
+      "type": "timeseries",
+      "title": "401 and 403 per second",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 13
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (status) (rate(http_server_requests_seconds_count{namespace=\"timeledger\", uri=~\"/api.*\", status=~\"401|403\"}[5m]))",
+          "legendFormat": "{{status}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps"
+        }
+      },
+      "description": "401: no or a bad token (or Cognito keys unreachable). 403: a valid token without a membership, an unverified e-mail, or the role.",
+      "id": 9
+    },
+    {
+      "type": "row",
+      "title": "Pods, scaling, the JVM",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 21
+      },
+      "panels": [],
+      "id": 10
+    },
+    {
+      "type": "timeseries",
+      "title": "API pods: desired by the HPA and ready",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 22
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(kube_horizontalpodautoscaler_status_desired_replicas{namespace=\"timeledger\", horizontalpodautoscaler=\"api\"})",
+          "legendFormat": "desired"
+        },
+        {
+          "refId": "B",
+          "expr": "sum(kube_deployment_status_replicas_available{namespace=\"timeledger\", deployment=\"api\"})",
+          "legendFormat": "ready"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {}
+      },
+      "description": "The phase H load test: desired climbs to 6, ready follows once Karpenter has the nodes.",
+      "id": 11
+    },
+    {
+      "type": "timeseries",
+      "title": "CPU per pod (request: 500m)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 22
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (pod) (rate(container_cpu_usage_seconds_total{namespace=\"timeledger\", container=\"api\"}[5m]))",
+          "legendFormat": "{{pod}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {}
+      },
+      "description": "No CPU limit: a starting JVM uses the spare CPU of the node for its JIT. The HPA aims at 70 % of the request (350m).",
+      "id": 12
+    },
+    {
+      "type": "timeseries",
+      "title": "Memory per pod (limit: 768 MiB)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 30
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (pod) (container_memory_working_set_bytes{namespace=\"timeledger\", container=\"api\"})",
+          "legendFormat": "{{pod}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes"
+        }
+      },
+      "description": "The app measured 288 MiB under load locally (38 % of the limit).",
+      "id": 13
+    },
+    {
+      "type": "timeseries",
+      "title": "JVM heap used and GC pauses",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 30
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (pod) (jvm_memory_used_bytes{namespace=\"timeledger\", area=\"heap\"})",
+          "legendFormat": "heap {{pod}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (pod) (rate(jvm_gc_pause_seconds_sum{namespace=\"timeledger\"}[5m]))",
+          "legendFormat": "GC s/s {{pod}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {}
+      },
+      "id": 14
+    },
+    {
+      "type": "timeseries",
+      "title": "Database connections (per pod: 5)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 38
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (pod) (hikaricp_connections_active{namespace=\"timeledger\"})",
+          "legendFormat": "active {{pod}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (pod) (hikaricp_connections_pending{namespace=\"timeledger\"})",
+          "legendFormat": "pending {{pod}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {}
+      },
+      "description": "Pending above 0: requests wait for a connection (an alert after 5 minutes).",
+      "id": 15
+    },
+    {
+      "type": "timeseries",
+      "title": "Restarts (30m)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 38
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (pod) (increase(kube_pod_container_status_restarts_total{namespace=\"timeledger\", container=\"api\"}[30m]))",
+          "legendFormat": "{{pod}}"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {}
+      },
+      "id": 16
+    },
+    {
+      "type": "row",
+      "title": "Logs (Loki)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 46
+      },
+      "panels": [],
+      "id": 17
+    },
+    {
+      "type": "timeseries",
+      "title": "Requests per tenant (from the request log)",
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 47
+      },
+      "description": "The tenant is only in the request log (its id, never its name), not in the metrics: a label per tenant would grow without limit. The basis of a per-tenant limit, if one is ever needed (notes, phase G).",
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (tenant) (count_over_time({namespace=\"timeledger\", container=\"api\"} | json | logger=\"timeledger.request\" | tenant != \"\" [5m]))",
+          "legendFormat": "{{tenant}}"
+        }
+      ],
+      "id": 18
+    },
+    {
+      "type": "logs",
+      "title": "Warnings and errors (API, Jobs)",
+      "datasource": {
+        "type": "loki",
+        "uid": "${loki}"
+      },
+      "gridPos": {
+        "h": 10,
+        "w": 24,
+        "x": 0,
+        "y": 55
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{namespace=\"timeledger\"} | json | level=~\"WARN|ERROR\""
+        }
+      ],
+      "options": {
+        "showTime": true,
+        "wrapLogMessage": true,
+        "sortOrder": "Descending"
+      },
+      "id": 19
+    }
+  ]
+}

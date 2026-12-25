@@ -26,6 +26,8 @@ resources:
   - api-httproute.yaml
   - api-hpa.yaml
   - api-pdb.yaml
+  - podmonitor.yaml # Prometheus scrapes the API's /metrics on the management port (phase G)
+  - prometheusrule.yaml # the app's alerts (phase G)
 configMapGenerator:
   # The RDS certificate authorities of eu-west-1 (public certificates, no secret): every process checks the
   # database's certificate against them (TIMELEDGER_DB_SSLROOTCERT, PGSSLROOTCERT: verify-full).
@@ -48,6 +50,16 @@ configMapGenerator:
     options:
       annotations:
         argocd.argoproj.io/sync-wave: "-3"
+  # The app's Grafana dashboard, from the JSON file (edit it in Grafana, export, save it in dashboards/). The
+  # platform's Grafana loads every ConfigMap labelled grafana_dashboard=1, in any namespace (its sidecar:
+  # searchNamespace ALL), so the dashboard ships with the app, in git. A fixed name: no pod mounts it.
+  - name: timeledger-dashboard
+    files:
+      - dashboards/timeledger.json
+    options:
+      disableNameSuffixHash: true
+      labels:
+        grafana_dashboard: "1"
 # bootstrap-sql keeps the content hash in its name (the default): a changed script is a new ConfigMap, never an
 # old one that a running Job still reads.
 #
