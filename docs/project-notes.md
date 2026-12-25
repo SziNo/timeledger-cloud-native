@@ -1640,3 +1640,195 @@ resource "aws_secretsmanager_secret_version" "config" {
   })
 }
 ```
+
+---
+
+## Phase D: the scripts know the app root
+
+### What was done
+
+The template's scripts handle `bootstrap`, `infra` and `platform`. Feedback Insights taught them a fourth root,
+`terraform/app`; those versions are copied here and changed where this project differs (Cognito instead of SQS, no
+first admin password, four secrets):
+
+- **`apply-all.sh`:** builds `terraform/app` after the platform, **only if `terraform/app/terraform.tfvars` exists**
+  (without it the platform alone, as in the template). Before the first apply it checks that the app's settings agree
+  with the other roots: the same GitHub subject as infra, an internal Gateway, GitOps on. The cost estimate counts one
+  more Karpenter node for the app's pods (`--app-nodes 1`). At the end it offers `github-ci-secrets.sh` again, for the
+  frontend deploy's values.
+- **`teardown.sh`:** destroys `terraform/app` as step 2b: after Argo CD's Applications, before the Gateways. The
+  leftover report also looks for the app's RDS instance, CloudFront distribution, Cognito user pool, Lambda function
+  and secrets. The `external-secrets` namespace is the app root's, so the namespace check leaves it to that destroy.
+- **`cost-estimate.sh`:** the database line (RDS PostgreSQL `db.t4g.micro`, its disk, four secrets) and a line for
+  Cognito, CloudFront, Lambda and S3 at 0 (their free tiers).
+- **`github-ci-secrets.sh`:** once `terraform/app` has outputs, it copies the frontend deploy's role, bucket and
+  distribution to the `production` environment (used in phase F).
+- **`lib/common.sh`:** `gateway_scheme`, so the summary says whether the Gateway is internal.
+- **`terraform/app/terraform.tfvars`:** made locally from the example, with the values taken from
+  `terraform/infra/terraform.tfvars` (git-ignored, never committed).
+
+### Why: the decisions
+
+| Decision                         | Chosen                                                         | Rejected, and why                                                                                                                                                                    |
+| -------------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| how the app root joins the build | **the existing scripts**, switched on by its tfvars            | a separate `apply-app.sh`: two scripts to remember, and the teardown would still need to know the order. Always required: the template's own test builds (platform only) would break |
+| when the app root is built       | **after the platform**                                         | before: it reads the cluster and the Gateway's NLB (data sources), which exist only after the platform                                                                               |
+| when it is destroyed             | **step 2b: after Argo CD's Applications, before the Gateways** | last: its data sources would no longer find the cluster and the NLB, so the destroy could not even plan, and RDS and the VPC origin's network interfaces would block the VPC delete  |
+| the consistency checks           | **before the first apply**                                     | letting Terraform find it: a wrong GitHub subject or a public Gateway shows only after a 20-minute infra apply, or at the first deploy                                               |
+| copied from Feedback Insights    | **yes, changed where Timeledger differs**                      | writing them again: the same order and checks, already tested live there (its phase H)                                                                                               |
+
+### The cost, with the app
+
+`./scripts/cost-estimate.sh --app-nodes 1` with this project's tfvars (one NAT gateway, observability and GitOps on):
+**0.412 USD an hour, 9.89 USD if left running for a day** (the script's output): the platform 0.351, the database
+0.024 (with the four secrets), one spot node for the app 0.037. This replaces phase B's 0.425 USD/h: that came from
+the template's version of the script, which did not know an internal Gateway or the app. A build with the app takes
+20–30 minutes longer
+(RDS, CloudFront's VPC origin), the teardown as much.
+
+### Checked
+
+- `bash -n` and `shellcheck -x` on every script;
+- `cost-estimate.sh` with the example tfvars, with and without `terraform/app/terraform.tfvars`: the database and
+  free-tier lines appear only with it;
+- not run against AWS yet: `apply-all.sh` and `teardown.sh` in the live test (phase H).
+
+### The code, with its comments
+
+`scripts/apply-all.sh`: the checks before the first apply
+
+```bash
+# The app root's settings that must agree with the other roots. Checked now, not after a 20-minute infra apply.
+if [ "$with_app" = true ]; then
+  # The frontend deploy role trusts the same GitHub subject as the CI roles of infra
+  [ "$(tfvar "$APP/terraform.tfvars" github_oidc_subject_prefix)" = "$oidc_prefix" ] \
+    || fail "github_oidc_subject_prefix differs in terraform/app and terraform/infra: the deploy role would refuse GitHub's tokens"
+  # CloudFront reaches the API through a VPC origin: that needs an INTERNAL load balancer
+  grep -Eq '^[[:space:]]*scheme[[:space:]]*=[[:space:]]*"internal"' "$PLATFORM/terraform.tfvars" \
+    || fail "the app needs the platform's Gateway internal: set gateway.scheme = \"internal\" in terraform/platform/terraform.tfvars"
+  # The app's Kubernetes side (Deployments, ExternalSecrets, Jobs) is deployed by Argo CD from git: without
+  # GitOps nothing would run it (this project has no push deploy, unlike the helpdesk project)
+  [ "$(tfvar_raw "$PLATFORM/terraform.tfvars" enable_gitops)" = "true" ] \
+    || fail "the app is deployed by Argo CD: set enable_gitops = true in terraform/platform/terraform.tfvars"
+fi
+
+# Elastic IPs: one per NAT gateway, and the quota (5 per region by default) is shared by the whole AWS account.
+# Ours (tag Project) do not count: on a re-run they already exist.
+nat_count=$(tfvar_raw "$INFRA/terraform.tfvars" az_count)
+[ "$(tfvar_raw "$INFRA/terraform.tfvars" single_nat_gateway)" = "true" ] && nat_count=1
+eip_used=$(aws ec2 describe-addresses --region "$region" --query 'length(Addresses)' --output text)
+eip_ours=$(aws ec2 describe-addresses --region "$region" --filters "Name=tag:Project,Values=$project" \
+  --query 'length(Addresses)' --output text)
+eip_quota=$(aws service-quotas get-service-quota --region "$region" --service-code ec2 --quota-code L-0263D0A3 \
+  --query 'Quota.Value' --output text 2> /dev/null || echo 5)
+eip_free=$(( ${eip_quota%.*} - eip_used + eip_ours ))
+[ "$eip_free" -ge "$nat_count" ] \
+  || fail "only $eip_free Elastic IP(s) free in $region (quota ${eip_quota%.*}, used $eip_used), the NAT gateways need $nat_count"
+info "Elastic IPs: $nat_count needed, $eip_free free in $region"
+
+# Spot nodes need the account-wide service-linked role AWSServiceRoleForEC2Spot before the first spot launch.
+# Karpenter's policy may not create it (by design): without it every node silently falls back to on-demand
+# (live test 2). One-time and free; teardown.sh does not delete it.
+if [ "$(tfvar_raw "$PLATFORM/terraform.tfvars" enable_karpenter)" = "true" ] \
+  && grep -E '^[[:space:]]*capacity_types[[:space:]]*=' "$PLATFORM/terraform.tfvars" | grep -q '"spot"'; then
+  if aws iam get-role --role-name AWSServiceRoleForEC2Spot > /dev/null 2>&1; then
+    info "EC2 Spot service-linked role: exists"
+  elif confirm "The EC2 Spot service-linked role is missing: Karpenter could launch on-demand nodes only. Create it now (one-time, account-wide, free)?"; then
+    aws iam create-service-linked-role --aws-service-name spot.amazonaws.com > /dev/null
+    info "EC2 Spot service-linked role: created"
+  else
+    warn "no EC2 Spot service-linked role: Karpenter launches on-demand nodes only (more expensive)"
+  fi
+fi
+
+# CI plans with an uploaded COPY of the infra tfvars: warn if the local file changed since then
+check_ci_tfvars_copy
+
+log "Cost (scripts/cost-estimate.sh: from the switches in the tfvars, prices of live test 2)"
+# With the app: one more Karpenter node for its pods (2 API pods x 500m CPU / 768Mi, the Jobs for a moment)
+if [ "$with_app" = true ]; then
+  "$SCRIPT_DIR/cost-estimate.sh" --app-nodes 1
+else
+  "$SCRIPT_DIR/cost-estimate.sh"
+fi
+if cost_guardian_installed; then
+  info "cost guardian: installed (it mails you if the environment is left running)"
+else
+  warn "the cost guardian is not installed: nothing warns you if you forget the teardown (./scripts/cost-guardian.sh apply)"
+fi
+warn "this creates billed AWS resources. When you are done: ./scripts/teardown.sh"
+confirm "Build the whole environment now?" || exit 0
+```
+
+`scripts/apply-all.sh`: step 5, the app root
+
+```bash
+# ---------- 5. app: the project's own AWS parts (only with terraform/app/terraform.tfvars) ----------
+# After the platform, because it READS what the platform made: the cluster (data "aws_eks_cluster") and the
+# Gateway's NLB (data "aws_lb", by the LB controller's tags). The NLB exists once the Gateway is Programmed.
+# Argo CD is already running by now: the app's manifests in git that need this root (the ExternalSecrets need
+# the External Secrets CRDs and the ClusterSecretStore) fail their first sync and succeed on a later one.
+if [ "$with_app" = true ]; then
+  app_cluster=$(tfvar "$APP/terraform.tfvars" cluster_name)
+  [ "$app_cluster" = "$cluster" ] \
+    || fail "cluster_name in terraform/app/terraform.tfvars ($app_cluster) differs from the infra output ($cluster)"
+  info "the app root takes 20-30 minutes: RDS ~10, the CloudFront distribution and its VPC origin 10-15, Cognito ~1"
+  tf_apply app
+  info "elapsed: $(elapsed)"
+
+  # The frontend deploy needs this root's outputs (its role, the bucket, the distribution):
+  # github-ci-secrets.sh copies them to the production environment. Step 3 ran before this root existed.
+  if command -v gh > /dev/null && confirm "Connect the frontend deploy to GitHub now (scripts/github-ci-secrets.sh again)?"; then
+    "$SCRIPT_DIR/github-ci-secrets.sh"
+  else
+    info "later: ./scripts/github-ci-secrets.sh (once terraform/app is applied it also sets the deploy's values)"
+  fi
+fi
+```
+
+`scripts/teardown.sh`: step 2b
+
+```bash
+  # ---------- 2b. app: the project's own AWS parts, before anything they read is deleted ----------
+  # The app root READS the cluster, the Gateway's NLB and the VPC (data sources), and builds on them: RDS in the
+  # private subnets, a CloudFront VPC origin on the NLB, an ingress rule on the cluster security group, Pod
+  # Identity associations, the External Secrets operator. So it goes before the Gateways (step 4):
+  #   - its data sources must still find the cluster and the NLB, or its destroy cannot even plan;
+  #   - RDS and the CloudFront VPC origin's network interfaces would block the VPC delete (step 7);
+  #   - a VPC origin pointing at a deleted NLB is a CloudFront error we never want to debug.
+  app_has_state=false
+  if [ -f "$TF_DIR/app/backend.hcl" ] && [ "$bucket_exists" = true ]; then
+    tf app init -input=false -reconfigure -backend-config=backend.hcl > /dev/null
+    [ -n "$(tf app state list 2> /dev/null)" ] && app_has_state=true
+  fi
+  if [ "$app_has_state" = true ]; then
+    log "2b. terraform destroy: app (RDS, CloudFront and its VPC origin, Cognito, secrets, roles, External Secrets)"
+    tf app destroy -input=false -auto-approve
+  else
+    log "2b. app: no state (or no app root), skipped"
+  fi
+```
+
+`scripts/teardown.sh`: the leftover report's app lines
+
+```bash
+# The app root's parts, by their names (terraform/app: <project>-db, the user pool <project>, the trigger
+# <project>-pre-token-generation, the distribution's "<project>: ..." comment, the secrets <project>/...)
+report "RDS instances" "$(aws rds describe-db-instances --region "$region" \
+  --query "DBInstances[?starts_with(DBInstanceIdentifier, '$project-')].DBInstanceIdentifier" --output text)"
+report "CloudFront distributions" "$(aws cloudfront list-distributions \
+  --query "DistributionList.Items[?starts_with(Comment, '$project:')].Id" --output text)"
+report "Cognito user pools" "$(aws cognito-idp list-user-pools --region "$region" --max-results 60 \
+  --query "UserPools[?Name=='$project'].Id" --output text)"
+report "Lambda functions" "$(aws lambda list-functions --region "$region" \
+  --query "Functions[?starts_with(FunctionName, '$project-')].FunctionName" --output text)"
+```
+
+`scripts/cost-estimate.sh`: the app's prices
+
+```bash
+PRICE_DB_MICRO_HOUR=0.018   # list price: RDS PostgreSQL db.t4g.micro, Single-AZ
+PRICE_DB_GP3_GB_MONTH=0.127 # list price: RDS gp3 storage (backups up to the database's size are free)
+PRICE_SECRET_MONTH=0.40     # list price: one Secrets Manager secret (4: db-admin, db-owner, db-app, config)
+SECRETS=4
+```
