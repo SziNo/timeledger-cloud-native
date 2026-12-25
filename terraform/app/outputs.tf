@@ -23,7 +23,49 @@ output "secret_names" {
   }
 }
 
+# ---------- The frontend: what the deploy workflow needs (phase F) ----------
+output "frontend_url" {
+  description = "The app's address: CloudFront's own domain."
+  value       = local.frontend_url
+}
+
+output "frontend_bucket_name" {
+  description = "The bucket the deploy uploads the built frontend to (without config.json: Terraform writes that)."
+  value       = aws_s3_bucket.frontend.bucket
+}
+
+output "cloudfront_distribution_id" {
+  description = "The distribution: the deploy invalidates index.html here after an upload."
+  value       = aws_cloudfront_distribution.frontend.id
+}
+
+# ---------- Identity: for creating users (admin-create-user) and for checking ----------
+output "cognito_user_pool_id" {
+  description = "The user pool: aws cognito-idp admin-create-user --user-pool-id <this> ... (with custom:tenant_id)."
+  value       = aws_cognito_user_pool.this.id
+}
+
+output "cognito_issuer" {
+  description = "The tokens' issuer (TIMELEDGER_AUTH_ISSUER, and the authority in config.json)."
+  value       = local.cognito_issuer
+}
+
+output "cognito_sign_in_domain" {
+  description = "The managed login pages and the token endpoint."
+  value       = local.cognito_domain_url
+}
+
+output "content_security_policy" {
+  description = "The CSP CloudFront sends, made from apps/frontend/security-headers.json: compare with the browser."
+  value       = local.content_security_policy
+}
+
 # ---------- The roles ----------
+output "github_frontend_role_arn" {
+  description = "GitHub Actions assumes this role to upload the frontend (phase F)."
+  value       = aws_iam_role.github_frontend.arn
+}
+
 output "external_secrets_role_arn" {
   description = "External Secrets' Pod Identity role (reads the four secrets)."
   value       = module.external_secrets_role.role_arn

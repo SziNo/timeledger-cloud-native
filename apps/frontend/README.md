@@ -54,8 +54,10 @@ pinned), and removes the stack again. So every run starts from the same data, an
 
 `security-headers.json` is the one place for them. `scripts/security-headers.mjs` fills in the identity provider
 (from `config.json`), and writes the nginx lines of the local edge
-(`Dockerfile`, `edge/nginx.conf`); on AWS, the CloudFront response headers policy is made from the same output.
-Why each header is what it is: `docs/project-notes.md`, A8.
+(`Dockerfile`, `edge/nginx.conf`). On AWS, the platform makes the CloudFront response headers policy from the same
+file, and fills in `{identity-provider}` with both Cognito origins: the issuer and the sign-in domain, where the token
+endpoint is (Keycloak has both on one origin, so the script needs only the issuer's). Why each header is what it is:
+`docs/project-notes.md`, A8.
 
 ## Configuration
 

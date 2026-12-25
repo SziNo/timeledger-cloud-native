@@ -8,7 +8,7 @@
 #   timeledger/db-admin   PGUSER, PGPASSWORD                                  only the bootstrap Job (the RDS master user)
 #   timeledger/db-owner   TIMELEDGER_DB_OWNER_USER, TIMELEDGER_DB_OWNER_PASSWORD   only the migrate Job (runs Flyway)
 #   timeledger/db-app     TIMELEDGER_DB_USER, TIMELEDGER_DB_PASSWORD          the API (migrate reads the user name only)
-#   timeledger/config     TIMELEDGER_DB_HOST, _PORT, _NAME, _SSLMODE, _SSLROOTCERT, _POOLSIZE   not secret: everyone
+#   timeledger/config     TIMELEDGER_DB_* (address, TLS, pool), TIMELEDGER_AUTH_*, TIMELEDGER_TRUSTED_PROXIES   not secret
 # ==========================================================================================
 
 locals {
@@ -103,8 +103,9 @@ resource "aws_secretsmanager_secret_version" "db_app" {
 }
 
 # ---------- timeledger/config: the settings from Terraform ----------
-# Not secret, but made here and specific to this build (the database's host name). External Secrets brings
-# them into the pods like the secrets. C2 adds the identity provider's settings (TIMELEDGER_AUTH_*).
+# Not secret, but made here and specific to this build (the database's host name, the user pool's id). External
+# Secrets brings them into the pods like the secrets. Each ExternalSecret takes only the keys its process needs
+# (phase E): the TIMELEDGER_AUTH_* settings only the API.
 resource "aws_secretsmanager_secret" "config" {
   name                    = "${var.project_name}/config"
   description             = "The app's settings from Terraform (the database's address, TLS)"
@@ -123,5 +124,16 @@ resource "aws_secretsmanager_secret_version" "config" {
     TIMELEDGER_DB_SSLMODE     = "verify-full"                       # TLS, the certificate AND the host name checked
     TIMELEDGER_DB_SSLROOTCERT = local.rds_ca_path                   # the RDS CA bundle, mounted in phase E
     TIMELEDGER_DB_POOLSIZE    = tostring(var.db_pool_size)          # connections per API pod
+
+    # The identity provider (identity.tf): the API checks every token against these.
+    TIMELEDGER_AUTH_ISSUER       = local.cognito_issuer                            # the exact `iss`
+    TIMELEDGER_AUTH_JWKS_URI     = "${local.cognito_issuer}/.well-known/jwks.json" # the public keys
+    TIMELEDGER_AUTH_CLIENT_ID    = aws_cognito_user_pool_client.web.id             # tokens of other clients are refused
+    TIMELEDGER_AUTH_CLIENT_CLAIM = "client_id"                                     # Cognito's access tokens have no azp
+    TIMELEDGER_AUTH_TENANT_CLAIM = local.tenant_claim                              # the claim the trigger writes
+
+    # Whose X-Forwarded-For the API believes: the VPC (the Gateway's Envoy pods and CloudFront's VPC origin are in
+    # it). Narrower than the app's default (every private range). Checked live in phase H.
+    TIMELEDGER_TRUSTED_PROXIES = data.aws_vpc.this.cidr_block
   })
 }

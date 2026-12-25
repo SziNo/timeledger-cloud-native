@@ -82,6 +82,17 @@ variable "db_password_version" {
   }
 }
 
+# ---------- GitHub Actions (the frontend deploy role, iam.tf) ----------
+variable "github_oidc_subject_prefix" {
+  description = "The start of the `sub` claim of this repository's GitHub tokens: the same as in terraform/infra/."
+  type        = string
+}
+
+variable "github_environment" {
+  description = "The GitHub environment of the deploy jobs: the same as in terraform/infra/ (production)."
+  type        = string
+}
+
 # ---------- External Secrets ----------
 variable "external_secrets_chart_version" {
   description = "Version of the external-secrets Helm chart (charts.external-secrets.io), e.g. 1.2.0."

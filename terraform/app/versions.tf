@@ -14,6 +14,10 @@ terraform {
       source  = "hashicorp/kubernetes" # the External Secrets operator's namespace
       version = "~> 3.0"               # the same major version as terraform/platform
     }
+    archive = {
+      source  = "hashicorp/archive" # zips the Cognito trigger's source file (identity.tf)
+      version = "~> 2.0"            # the same as terraform/account
+    }
     helm = {
       source  = "hashicorp/helm" # the External Secrets operator: cluster-wide, so Terraform, not Argo CD
       version = "~> 3.0"         # the same major version as terraform/platform

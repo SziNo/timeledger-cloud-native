@@ -1,5 +1,5 @@
 {
-  "$comment": "The one place for the security headers of the frontend. The local edge (edge/, apps/compose.yaml) and, in the platform phase, the CloudFront response headers policy are made from it by scripts/security-headers.mjs. {identity-provider} is filled in per environment, from config.json. The policy is the same for every build: the build has no inline script (the script checks it). Why style-src has 'unsafe-inline' (measured): docs/project-notes.md, A8.",
+  "$comment": "The one place for the security headers of the frontend. The local edge (edge/, apps/compose.yaml) is made from it by scripts/security-headers.mjs, and the platform makes the CloudFront response headers policy from it. {identity-provider} is filled in per environment: locally the issuer's origin from config.json; on AWS both Cognito origins (the issuer and the sign-in domain). The policy is the same for every build: the build has no inline script (the script checks it). Why style-src has 'unsafe-inline' (measured): docs/project-notes.md, A8.",
   "contentSecurityPolicy": {
     "default-src": ["'self'"],
     "script-src": ["'self'"],

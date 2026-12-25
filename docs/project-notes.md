@@ -693,3 +693,950 @@ output "external_secrets_role_arn" {
   value       = module.external_secrets_role.role_arn
 }
 ```
+
+---
+
+## Phase C2: sign-in (Cognito), the frontend (S3 + CloudFront), the deploy role
+
+### What was done
+
+All in `terraform/app`, next to C1:
+
+- **`identity.tf`:** a Cognito user pool (Essentials), the managed login pages on a Cognito domain, the frontend's app
+  client (code flow + PKCE, no secret, rotating refresh tokens), and the **Pre Token Generation trigger** (a small
+  Python Lambda, `lambda/pre_token_generation.py`) that puts the tenant, `email` and `email_verified` into the access
+  token.
+- **`frontend.tf`:** the private bucket, CloudFront with two origins (S3, and the Gateway's internal NLB through a VPC
+  origin, `api.tf`), the SPA routing function, the **response headers policy made from the app's own
+  `apps/frontend/security-headers.json`**, and **`config.json` written by Terraform**.
+- **`iam.tf`:** the GitHub Actions role of the frontend deploy (phase F), which may not touch `config.json`.
+- **`docs/architecture.md`** (new): what connects to what and where it runs, as diagrams: the big picture, the
+  sign-in, the secrets. Updated with every later phase.
+- **`secrets.tf`:** `timeledger/config` gets the `TIMELEDGER_AUTH_*` settings and `TIMELEDGER_TRUSTED_PROXIES`.
+- **The app's docs** (`apps/frontend/README.md`, the `$comment` in `security-headers.json`, a comment in
+  `scripts/security-headers.mjs`): CloudFront's policy is made by the platform from the same file.
+
+Copied from Feedback Insights with the comments changed: `api.tf`, `functions/spa-routing.js`, most of
+`frontend.tf`, the deploy role.
+
+### Why: the decisions
+
+| Decision                       | Chosen                                                                             | Rejected, and why                                                                                                                                                                             |
+| ------------------------------ | ---------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| the tenant in the access token | **a Pre Token Generation trigger, event version 2**, on the **Essentials** tier    | version 1: changes only the ID token, and the API refuses ID tokens. Lite tier: has no version 2. Looking the tenant up by `sub` in the database: a hole in row-level security (the app's A3) |
+| `custom:tenant_id`             | **immutable**: set when the user is created, never after                           | mutable, with the app client unable to write it: an administrator's API call could still move a user to another company's data. Someone in two companies gets two accounts                    |
+| who makes accounts             | **administrators only** (`admin-create-user`, with the tenant)                     | self sign-up: an account without a tenant, which the API can only refuse                                                                                                                      |
+| the sign-in pages              | **Cognito's managed login** (version 2), Cognito's own look                        | the classic hosted UI: the older pages. A sign-in page of our own: passwords would pass through our code                                                                                      |
+| the security headers           | **Terraform reads `security-headers.json`** and fills `{identity-provider}` itself | `headers.json` from the generator, applied by CI: a second writer of the same CloudFront policy. Copied by hand, as in Feedback Insights: two places that drift apart                         |
+| `{identity-provider}`          | **both Cognito origins**: the issuer and the sign-in domain                        | the issuer only (what the generator does): the token endpoint is on the second origin, so the browser's token request would be blocked by `connect-src`                                       |
+| `config.json`                  | **written by Terraform** into the bucket, the deploy role may not change it        | written by the deploy workflow from Terraform's outputs: the workflow would need the state. Built into the app: one build per environment, against the app's rule (one build everywhere)      |
+| token lifetimes                | **the same as Keycloak locally**: access 5 minutes, refresh 10 hours, rotated      | Cognito's defaults (access 60 minutes, refresh 30 days): a stolen token is good for much longer, and local tests would not show how the app behaves on AWS                                    |
+| `TIMELEDGER_TRUSTED_PROXIES`   | **the VPC's range**                                                                | the app's default (every private range): wider than needed. Checked live in H: the client IP in the API's request log must be the browser's                                                   |
+| the trigger's language         | **Python**, like the template's Lambdas                                            | Node.js: works as well, but a second language for one 20-line function                                                                                                                        |
+
+### How it fits together (no cycle)
+
+The app client needs CloudFront's address (its callback URL); CloudFront needs the headers policy; the policy needs
+the Cognito domain (for `connect-src`); the domain needs the user pool. None of these needs the app client, so
+Terraform builds them in this order: user pool → domain → headers policy → distribution → app client → `config.json`
+and the managed login branding.
+
+### The cost (my numbers, to check on the AWS pricing pages before the live test)
+
+| Part                       | Price                                                                                         |
+| -------------------------- | --------------------------------------------------------------------------------------------- |
+| Cognito Essentials         | free up to 10,000 monthly active users (as far as I know: check), then about 0.015 USD a user |
+| the Lambda trigger         | the free tier (a few calls per sign-in)                                                       |
+| CloudFront, the VPC origin | the free tier; the VPC origin has no charge of its own                                        |
+| S3                         | cents                                                                                         |
+
+A lab with two or three test users stays at zero. The VPC origin takes 10–15 minutes to create and as long to delete:
+the build and the teardown get that much longer.
+
+### To check live (phase H)
+
+- the access token has `tenant_id`, `email` and a boolean `email_verified` (decode one after signing in);
+- **refresh token rotation:** the second use of an old refresh token fails, and the frontend keeps working across
+  several renewals (5-minute access tokens);
+- the browser's console shows no CSP violation during sign-in, renewal and sign-out;
+- `curl -sI https://<distribution>/` and `/api/me` carry the headers; `/config.json` is Terraform's, not the local one;
+- the API's request log has the browser's IP, not the Gateway's.
+
+### The code, with its comments
+
+`terraform/app/identity.tf`
+
+```hcl
+# ==========================================================================================
+# Identity: a Cognito user pool, the frontend's app client, the sign-in pages, and the trigger that puts
+# the tenant into the access token. Locally Keycloak does the same job (apps/api/dev/keycloak).
+#
+# The API checks (apps/api/README.md, "Sign-in"): the issuer, RS256, the client in `client_id` (Cognito's access
+# tokens have no `azp`), a tenant claim that is a UUID, and for linking a member: `email` + `email_verified`.
+# ==========================================================================================
+
+locals {
+  # The claim the trigger writes and the API reads (TIMELEDGER_AUTH_TENANT_CLAIM): one name, set here only.
+  tenant_claim = "tenant_id"
+
+  # The issuer: every token's `iss`, and the base of the discovery document and the keys (JWKS).
+  # `endpoint` is the issuer without the scheme: cognito-idp.<region>.amazonaws.com/<pool id>.
+  cognito_issuer = "https://${aws_cognito_user_pool.this.endpoint}"
+
+  # The sign-in pages and the token endpoint (/oauth2/token): a second origin, on Cognito's own domain.
+  cognito_domain_url = "https://${aws_cognito_user_pool_domain.this.domain}.auth.${var.region}.amazoncognito.com"
+
+  # The browser calls both (discovery and keys at the issuer, tokens at the domain): the CSP's connect-src
+  # gets both (frontend.tf). Origins only: no path in a CSP source.
+  identity_origins = [
+    "https://cognito-idp.${var.region}.amazonaws.com",
+    local.cognito_domain_url,
+  ]
+}
+
+# ---------- The user pool ----------
+resource "aws_cognito_user_pool" "this" {
+  name = var.project_name # shown in the console
+
+  # Essentials: needed for the Pre Token Generation trigger's event version 2 (claims in the ACCESS token) and for
+  # refresh token rotation. Lite has neither. Billed per monthly active user above the free tier (notes, C2).
+  user_pool_tier = "ESSENTIALS"
+
+  # A lab: destroy may delete it. Production: ACTIVE, so a wrong apply cannot delete every user.
+  deletion_protection = "INACTIVE"
+
+  # People sign in with their e-mail address, case ignored (Ada@Example.com = ada@example.com).
+  username_attributes      = ["email"]
+  auto_verified_attributes = ["email"] # Cognito sends a code to verify it
+  username_configuration {
+    case_sensitive = false
+  }
+
+  # No sign-up page: every user belongs to a tenant, so an administrator creates them, with the tenant set
+  # (admin-create-user). Someone who found the sign-in page cannot make an account.
+  admin_create_user_config {
+    allow_admin_create_user_only = true
+  }
+
+  password_policy {
+    minimum_length                   = 12 # length beats character rules; the rules below are Cognito's defaults
+    require_lowercase                = true
+    require_uppercase                = true
+    require_numbers                  = true
+    require_symbols                  = true
+    temporary_password_validity_days = 3 # the first password from the administrator: changed at the first sign-in
+  }
+
+  # A second factor with an authenticator app, for whoever turns it on (no SMS: costs money and is weaker).
+  mfa_configuration = "OPTIONAL"
+  software_token_mfa_configuration {
+    enabled = true
+  }
+
+  # A forgotten password: a code to the verified e-mail address.
+  account_recovery_setting {
+    recovery_mechanism {
+      name     = "verified_email"
+      priority = 1
+    }
+  }
+
+  # A changed e-mail address counts only after its code is entered: until then the old one stays, verified.
+  # Without this, a user could set someone else's address and look "verified" for it.
+  user_attribute_update_settings {
+    attributes_require_verification_before_update = ["email"]
+  }
+
+  # The tenant: custom:tenant_id. IMMUTABLE: set once, when the administrator creates the user, never changed after,
+  # not even by an administrator (someone in two companies gets two accounts). A schema attribute can never be
+  # changed or removed after the pool exists: a change here means a NEW pool (every user gone).
+  schema {
+    name                     = local.tenant_claim # Cognito adds the custom: prefix
+    attribute_data_type      = "String"
+    mutable                  = false
+    developer_only_attribute = false
+    required                 = false # custom attributes cannot be required
+
+    string_attribute_constraints {
+      min_length = 36 # a UUID with dashes, exactly (the API checks the format too)
+      max_length = 36
+    }
+  }
+
+  # The trigger, event version 2: it may change the ACCESS token (version 1: only the ID token).
+  lambda_config {
+    pre_token_generation_config {
+      lambda_arn     = aws_lambda_function.pre_token.arn
+      lambda_version = "V2_0"
+    }
+  }
+}
+
+# ---------- The sign-in pages: Cognito's managed login, on Cognito's own domain ----------
+# The prefix must be unique in the region across every AWS account: a random suffix, kept in the state.
+resource "random_id" "cognito_domain" {
+  byte_length = 4 # 8 hexadecimal characters
+}
+
+resource "aws_cognito_user_pool_domain" "this" {
+  domain       = "${var.project_name}-${random_id.cognito_domain.hex}" # https://<this>.auth.<region>.amazoncognito.com
+  user_pool_id = aws_cognito_user_pool.this.id
+
+  # 2: the newer "managed login" pages (version 1: the classic hosted UI). Version 2 shows nothing until a
+  # branding exists for the client (below).
+  managed_login_version = 2
+}
+
+# Cognito's default look: no colours or logo of our own to keep in the code.
+resource "aws_cognito_managed_login_branding" "web" {
+  user_pool_id                = aws_cognito_user_pool.this.id
+  client_id                   = aws_cognito_user_pool_client.web.id
+  use_cognito_provided_values = true
+}
+
+# ---------- The frontend's app client ----------
+resource "aws_cognito_user_pool_client" "web" {
+  name         = "${var.project_name}-web" # Keycloak's timeledger-web
+  user_pool_id = aws_cognito_user_pool.this.id
+
+  # A public client: the code runs in the browser, where a secret cannot be kept. PKCE protects the code instead
+  # (the frontend always sends it: angular-auth-oidc-client, responseType 'code').
+  generate_secret = false
+
+  # The authorization code flow only (no implicit flow: tokens in the URL), on the managed login pages.
+  allowed_oauth_flows_user_pool_client = true
+  allowed_oauth_flows                  = ["code"]
+  allowed_oauth_scopes                 = ["openid", "profile", "email"] # what the frontend asks for (auth.config.ts)
+  supported_identity_providers         = ["COGNITO"]                    # the pool's own users, no Google or SAML
+
+  # Where Cognito may send the browser back: the app's origin, exactly (redirectUrl = window.location.origin).
+  # CloudFront's own address, so the client depends on the distribution, not the other way round.
+  callback_urls = [local.frontend_url]
+  logout_urls   = [local.frontend_url]
+
+  # The app never sends passwords to Cognito's API itself (only the managed login pages do): only refreshing.
+  explicit_auth_flows = ["ALLOW_REFRESH_TOKEN_AUTH"]
+
+  # The same lifetimes as Keycloak locally: a 5-minute access token, renewed in the background.
+  access_token_validity  = 5
+  id_token_validity      = 5
+  refresh_token_validity = 600 # 10 hours: a working day, then a new sign-in (Keycloak's default session)
+  token_validity_units {
+    access_token  = "minutes"
+    id_token      = "minutes"
+    refresh_token = "minutes"
+  }
+
+  # Rotation, as Keycloak does locally (revokeRefreshToken): every refresh returns a NEW refresh token and the old
+  # one stops working. A stolen refresh token is good for one use, and that use shows (the owner's next refresh fails).
+  refresh_token_rotation {
+    feature                    = "ENABLED"
+    retry_grace_period_seconds = 0 # the old token works not a second longer (Keycloak: refreshTokenMaxReuse 0)
+  }
+
+  enable_token_revocation       = true      # sign-out revokes the refresh token (/oauth2/revoke)
+  prevent_user_existence_errors = "ENABLED" # a wrong e-mail and a wrong password get the same answer
+}
+
+# ---------- The trigger: Lambda ----------
+data "archive_file" "pre_token" {
+  type        = "zip"
+  source_file = "${path.module}/lambda/pre_token_generation.py"  # one file, no dependencies
+  output_path = "${path.module}/.build/pre_token_generation.zip" # git-ignored, made again by every plan
+}
+
+locals {
+  pre_token_function_name = "${var.project_name}-pre-token-generation"
+}
+
+# Created by us, so it has a retention and goes away with destroy (Lambda would create one that stays forever).
+resource "aws_cloudwatch_log_group" "pre_token" {
+  name              = "/aws/lambda/${local.pre_token_function_name}"
+  retention_in_days = 7
+}
+
+data "aws_iam_policy_document" "lambda_trust" {
+  statement {
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "Service"
+      identifiers = ["lambda.amazonaws.com"]
+    }
+  }
+}
+
+resource "aws_iam_role" "pre_token" {
+  name               = local.pre_token_function_name
+  assume_role_policy = data.aws_iam_policy_document.lambda_trust.json
+}
+
+# Only writing its own logs: the function calls no AWS service (not AWSLambdaBasicExecutionRole, which may create
+# log groups anywhere).
+data "aws_iam_policy_document" "pre_token_logs" {
+  statement {
+    actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+    resources = ["${aws_cloudwatch_log_group.pre_token.arn}:*"]
+  }
+}
+
+resource "aws_iam_role_policy" "pre_token_logs" {
+  name   = "logs"
+  role   = aws_iam_role.pre_token.id
+  policy = data.aws_iam_policy_document.pre_token_logs.json
+}
+
+resource "aws_lambda_function" "pre_token" {
+  function_name    = local.pre_token_function_name
+  description      = "Cognito: the tenant, email and email_verified into the access token"
+  role             = aws_iam_role.pre_token.arn
+  runtime          = "python3.13"
+  architectures    = ["arm64"] # Graviton: cheaper per second for the same small job
+  handler          = "pre_token_generation.handler"
+  filename         = data.archive_file.pre_token.output_path
+  source_code_hash = data.archive_file.pre_token.output_base64sha256 # a code change means a new version
+  memory_size      = 128
+  timeout          = 3 # Cognito waits 5 seconds at most; the function needs milliseconds
+
+  environment {
+    variables = {
+      TENANT_CLAIM = local.tenant_claim # the same name the API reads
+    }
+  }
+
+  depends_on = [aws_cloudwatch_log_group.pre_token, aws_iam_role_policy.pre_token_logs]
+}
+
+# Cognito may call the function: only THIS user pool (without source_arn, any pool of any account could).
+resource "aws_lambda_permission" "cognito" {
+  statement_id  = "AllowCognito"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.pre_token.function_name
+  principal     = "cognito-idp.amazonaws.com"
+  source_arn    = aws_cognito_user_pool.this.arn
+}
+```
+
+`terraform/app/lambda/pre_token_generation.py`
+
+```python
+"""Cognito Pre Token Generation trigger, event version 2 (V2_0): puts the tenant and the e-mail into the ACCESS token.
+
+The API reads only access tokens (it refuses ID tokens), and Cognito puts custom attributes and email_verified only
+into the ID token. This trigger copies three user attributes into the access token, at sign-in AND at every refresh:
+
+  custom:tenant_id -> TENANT_CLAIM (tenant_id): the API's TIMELEDGER_AUTH_TENANT_CLAIM, the same name from Terraform
+  email            -> email
+  email_verified   -> email_verified, as a JSON boolean (Cognito keeps attributes as text: "true")
+
+A user without a tenant gets no tenant claim: the API refuses such a token (401), so nothing is decided here.
+No AWS calls, no dependencies: it only reads the event Cognito sends and answers within Cognito's 5 seconds.
+"""
+
+import os
+
+TENANT_CLAIM = os.environ["TENANT_CLAIM"]  # set by Terraform (identity.tf): a missing value stops at the first call
+
+
+def handler(event, context):
+    attributes = event["request"]["userAttributes"]  # every attribute of the user, as text
+    claims = {}
+
+    tenant = attributes.get("custom:tenant_id")  # set once, by an administrator, when the user is created
+    if tenant:
+        claims[TENANT_CLAIM] = tenant
+
+    if "email" in attributes:
+        claims["email"] = attributes["email"]
+    if "email_verified" in attributes:
+        claims["email_verified"] = attributes["email_verified"] == "true"  # "true"/"false" -> true/false
+
+    # Only the access token changes; the ID token stays as Cognito makes it.
+    event["response"]["claimsAndScopeOverrideDetails"] = {
+        "accessTokenGeneration": {"claimsToAddOrOverride": claims},
+    }
+    return event
+```
+
+`terraform/app/frontend.tf`
+
+```hcl
+# ==========================================================================================
+# The frontend: the built Angular app (static files) in a private S3 bucket, served by CloudFront.
+# Nobody reaches the bucket directly: only this CloudFront distribution may read it (OAC).
+# The address is CloudFront's own: https://<id>.cloudfront.net (no domain of our own, no certificate to manage).
+# ==========================================================================================
+
+data "aws_caller_identity" "current" {} # this account's id: only for the bucket's unique name
+
+locals {
+  # The app's address: CloudFront's own domain. Cognito's app client sends the browser back here (identity.tf).
+  frontend_url = "https://${aws_cloudfront_distribution.frontend.domain_name}"
+}
+
+# ---------- The bucket ----------
+# Bucket names are global across all AWS accounts: the account ID and the region make it unique
+# (the same pattern as the state bucket).
+resource "aws_s3_bucket" "frontend" {
+  bucket = "${var.project_name}-frontend-${data.aws_caller_identity.current.account_id}-${var.region}"
+
+  # A lab: the files are only a build output (CI uploads them again), so destroy may empty the bucket.
+  force_destroy = true
+}
+
+# All four switches on: no public ACL, no public bucket policy, whatever is written later.
+resource "aws_s3_bucket_public_access_block" "frontend" {
+  bucket = aws_s3_bucket.frontend.id
+
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
+}
+
+# ACLs off: only the bucket policy decides who may read (the default for new buckets, written out).
+resource "aws_s3_bucket_ownership_controls" "frontend" {
+  bucket = aws_s3_bucket.frontend.id
+
+  rule {
+    object_ownership = "BucketOwnerEnforced"
+  }
+}
+
+# Encrypted with S3's own key (SSE-S3): free, and CloudFront can read it through OAC without a KMS key policy.
+resource "aws_s3_bucket_server_side_encryption_configuration" "frontend" {
+  bucket = aws_s3_bucket.frontend.id
+
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm = "AES256"
+    }
+  }
+}
+
+# ---------- Who may read it: only our distribution ----------
+# Origin Access Control: CloudFront signs every request to S3 (SigV4), S3 checks the signature.
+resource "aws_cloudfront_origin_access_control" "frontend" {
+  name                              = "${var.project_name}-frontend"
+  description                       = "CloudFront reads the frontend bucket"
+  origin_access_control_origin_type = "s3"
+  signing_behavior                  = "always"
+  signing_protocol                  = "sigv4"
+}
+
+data "aws_iam_policy_document" "frontend_bucket" {
+  statement {
+    sid       = "CloudFrontReadsTheFiles"
+    actions   = ["s3:GetObject"]
+    resources = ["${aws_s3_bucket.frontend.arn}/*"]
+
+    principals {
+      type        = "Service"
+      identifiers = ["cloudfront.amazonaws.com"]
+    }
+
+    # Not any CloudFront distribution of any account: only this one.
+    condition {
+      test     = "StringEquals"
+      variable = "AWS:SourceArn"
+      values   = [aws_cloudfront_distribution.frontend.arn]
+    }
+  }
+}
+
+resource "aws_s3_bucket_policy" "frontend" {
+  bucket = aws_s3_bucket.frontend.id
+  policy = data.aws_iam_policy_document.frontend_bucket.json
+
+  # The public access block first: with it, a policy that made the bucket public would be refused.
+  depends_on = [aws_s3_bucket_public_access_block.frontend]
+}
+
+# ---------- The SPA routes ----------
+resource "aws_cloudfront_function" "spa_routing" {
+  name    = "${var.project_name}-spa-routing"
+  runtime = "cloudfront-js-2.0"
+  comment = "Angular routes without a file (/week) get index.html"
+  publish = true
+  code    = file("${path.module}/functions/spa-routing.js")
+}
+
+# ---------- The distribution ----------
+# AWS's managed policies, looked up by name: caching for static files.
+data "aws_cloudfront_cache_policy" "caching_optimized" {
+  name = "Managed-CachingOptimized"
+}
+
+# ---------- The security headers: from the app's own file, apps/frontend/security-headers.json ----------
+# One source for the local edge (nginx, made by apps/frontend/scripts/security-headers.mjs) and for CloudFront
+# (made here). {identity-provider} becomes BOTH Cognito origins (identity.tf): the issuer and the sign-in domain.
+locals {
+  security_headers = jsondecode(file("${path.module}/../../apps/frontend/security-headers.json"))
+
+  # "directive source source": a placeholder becomes its list of origins. Terraform walks a map in key order,
+  # so the directives come sorted, not in the file's order: the order of CSP directives does not matter.
+  csp_directives = [
+    for directive, sources in local.security_headers.contentSecurityPolicy : join(" ", concat(
+      [directive],
+      flatten([for source in sources : source == "{identity-provider}" ? local.identity_origins : [source]]),
+    ))
+  ]
+  content_security_policy = join("; ", local.csp_directives)
+
+  # The other headers. CloudFront has a field of its own for each security header (a custom header may not
+  # carry one), so the values are taken apart here, and the checks below stop on anything not understood.
+  other_headers = local.security_headers.headers
+  hsts          = local.other_headers["Strict-Transport-Security"] # max-age=<seconds>; includeSubDomains
+  known_headers = ["Permissions-Policy", "Referrer-Policy", "Strict-Transport-Security", "X-Content-Type-Options"]
+}
+
+resource "aws_cloudfront_response_headers_policy" "security" {
+  name    = "${var.project_name}-security-headers"                               # the policy's name in CloudFront
+  comment = "From apps/frontend/security-headers.json: CSP, HSTS, nosniff, more" # shown in the console
+
+  security_headers_config {
+    # What the browser may load and from where. The most important XSS defence.
+    content_security_policy {
+      content_security_policy = local.content_security_policy
+      override                = true # replaces the header if the origin (the API) sent one
+    }
+
+    # HTTPS only (HSTS), as long as the file says. No preload: decided when the app has its own domain.
+    strict_transport_security {
+      access_control_max_age_sec = tonumber(regex("max-age=([0-9]+)", local.hsts)[0])
+      include_subdomains         = strcontains(local.hsts, "includeSubDomains")
+      preload                    = strcontains(local.hsts, "preload")
+      override                   = true
+    }
+
+    # The browser must not guess a file's type: a text file is never run as a script.
+    content_type_options {
+      override = true # X-Content-Type-Options: nosniff (the only value; checked below)
+    }
+
+    # What other sites learn in the Referer header.
+    referrer_policy {
+      referrer_policy = local.other_headers["Referrer-Policy"] # no-referrer: nothing at all
+      override        = true
+    }
+  }
+
+  # Not a security header to CloudFront: a custom header.
+  custom_headers_config {
+    items {
+      header   = "Permissions-Policy" # the browser features the app never uses: camera, microphone, ...
+      value    = local.other_headers["Permissions-Policy"]
+      override = true
+    }
+  }
+
+  lifecycle {
+    # The generator's rule: stop on anything not understood rather than serve a weaker policy.
+    precondition {
+      condition     = toset(keys(local.other_headers)) == toset(local.known_headers)
+      error_message = "security-headers.json has a header this policy does not map (or misses one): change frontend.tf with it."
+    }
+    precondition {
+      condition     = !strcontains(local.content_security_policy, "{")
+      error_message = "The CSP still has a {placeholder} after filling in {identity-provider}: frontend.tf does not know it."
+    }
+    precondition {
+      condition     = can(regex("^max-age=[0-9]+(; includeSubDomains)?(; preload)?$", local.hsts))
+      error_message = "Strict-Transport-Security in security-headers.json has a form frontend.tf does not understand."
+    }
+    precondition {
+      condition     = local.other_headers["X-Content-Type-Options"] == "nosniff"
+      error_message = "X-Content-Type-Options can only be nosniff in CloudFront."
+    }
+  }
+}
+
+# ---------- config.json: the environment's settings for the one build ----------
+# The build reads /config.json at start (apps/frontend/src/app/auth/auth.config.ts): the issuer and the client id.
+# Terraform knows both, so Terraform writes it. The deploy workflow (phase F) uploads the build WITHOUT its own
+# config.json (that one points to the local Keycloak) and may not touch this one (iam.tf).
+resource "aws_s3_object" "config" {
+  bucket       = aws_s3_bucket.frontend.id
+  key          = "config.json"
+  content_type = "application/json"
+
+  # Read again on every start: a new client id must not wait for a cache to expire.
+  cache_control = "no-cache"
+
+  content = jsonencode({
+    authority = local.cognito_issuer                # the issuer: discovery at <authority>/.well-known/openid-configuration
+    clientId  = aws_cognito_user_pool_client.web.id # the app client (identity.tf)
+  })
+}
+
+resource "aws_cloudfront_distribution" "frontend" {
+  enabled = true
+  # The name shown in the console's list of distributions.
+  comment = "${var.project_name}: frontend (S3) and API (Gateway)"
+  # What https://<id>.cloudfront.net/ (no path) returns.
+  default_root_object = "index.html"
+  # Edge locations in Europe and North America only: the cheapest price class.
+  price_class = "PriceClass_100"
+  # HTTP/2 and HTTP/3 (QUIC) to the browsers: fewer round trips. And answers on IPv6 too, at no extra cost.
+  http_version    = "http2and3"
+  is_ipv6_enabled = true
+
+  # ---------- Where the files come from: an "origin" (the second one below: the Gateway) ----------
+  origin {
+    # Our own label: the behaviors below refer to the origin by it.
+    origin_id = "frontend-s3"
+    # The bucket's address in its region.
+    domain_name = aws_s3_bucket.frontend.bucket_regional_domain_name
+    # Sign every request to the bucket (the OAC above): this is what the bucket policy lets in.
+    origin_access_control_id = aws_cloudfront_origin_access_control.frontend.id
+  }
+
+  # The second origin: the platform's Gateway through the VPC origin (api.tf).
+  origin {
+    # Our own label: the /api/* behavior below refers to the origin by it.
+    origin_id = "gateway-nlb"
+    # The NLB's DNS name. It is private, but CloudFront resolves it inside the VPC.
+    domain_name = data.aws_lb.gateway.dns_name
+
+    vpc_origin_config {
+      vpc_origin_id = aws_cloudfront_vpc_origin.gateway.id
+    }
+  }
+
+  # ---------- What to do with a request: a "behavior" (this one: every path; /api/* is below) ----------
+  default_cache_behavior {
+    # Send the request to the origin above.
+    target_origin_id = "frontend-s3"
+    # http:// gets a 301 redirect to https://.
+    viewer_protocol_policy = "redirect-to-https"
+    # Read only: static files take no POST or DELETE. Both methods are cached at the edge.
+    # The hashed files (main-<hash>.js) may stay long; index.html and config.json say no-cache (config.json: above; index.html: the deploy, phase F).
+    allowed_methods = ["GET", "HEAD"]
+    cached_methods  = ["GET", "HEAD"]
+    # gzip / brotli for the browsers that accept it: smaller JS and CSS.
+    compress = true
+
+    # How long an edge location keeps a file, and what the cache key is (AWS-managed: the path only).
+    cache_policy_id = data.aws_cloudfront_cache_policy.caching_optimized.id
+    # Headers added to every answer: CSP, HSTS, X-Content-Type-Options, X-Frame-Options, Referrer-Policy...
+    response_headers_policy_id = aws_cloudfront_response_headers_policy.security.id
+
+    # Runs before the cache is even checked: /week becomes /index.html (functions/spa-routing.js).
+    function_association {
+      event_type   = "viewer-request"
+      function_arn = aws_cloudfront_function.spa_routing.arn
+    }
+  }
+
+  # ---------- /api/*: to the backend (the API serves only /api/* on 8080; 8081 with /healthz, /readyz, /metrics stays inside the cluster) ----------
+  # An ordered behavior is checked before the default one: /api/* goes here, everything else to S3.
+  ordered_cache_behavior {
+    path_pattern     = "/api/*"
+    target_origin_id = "gateway-nlb"
+    # https-only, not redirect-to-https: a 301 for a POST would make the browser send it again as a GET.
+    viewer_protocol_policy = "https-only"
+    # Every method: the API writes (POST, PATCH, DELETE). Only GET and HEAD could be cached at all.
+    allowed_methods = ["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"]
+    cached_methods  = ["GET", "HEAD"]
+    compress        = true
+
+    # Nothing cached: the answers belong to the logged-in user (api.tf).
+    cache_policy_id = data.aws_cloudfront_cache_policy.caching_disabled.id
+    # The whole request passed on: Host, Authorization, cookies, query strings (api.tf).
+    origin_request_policy_id = data.aws_cloudfront_origin_request_policy.all_viewer.id
+    # The same security headers as the frontend's answers.
+    response_headers_policy_id = aws_cloudfront_response_headers_policy.security.id
+  }
+
+  # A required block: no country is blocked.
+  restrictions {
+    geo_restriction {
+      restriction_type = "none"
+    }
+  }
+
+  # CloudFront's own certificate for *.cloudfront.net: no domain, no ACM certificate.
+  viewer_certificate {
+    cloudfront_default_certificate = true
+  }
+}
+```
+
+`terraform/app/iam.tf`
+
+```hcl
+# ==========================================================================================
+# Who may do what for the app:
+#   - GitHub Actions, frontend: upload the built files to the bucket and refresh CloudFront's cache (C2).
+#   - External Secrets (Pod Identity): read the app's four secrets, nothing else (C1).
+# The Cognito trigger's own role is next to it (identity.tf). No backend deploy role, as in Feedback Insights:
+# with GitOps, Argo CD inside the cluster pulls the manifests from git, so nobody outside needs rights on it.
+# ==========================================================================================
+
+# ---------- GitHub Actions: who may assume the deploy roles ----------
+# The GitHub OIDC provider: one per AWS account, created earlier (infra: create_github_oidc_provider). Only looked up.
+data "aws_iam_openid_connect_provider" "github" {
+  url = "https://token.actions.githubusercontent.com"
+}
+
+# The trust policy of the deploy role: a GitHub token, for THIS repository, from a job that runs in the
+# production environment. That environment only allows main and needs my approval (github-setup.sh).
+data "aws_iam_policy_document" "github_deploy_trust" {
+  statement {
+    # An outside identity (GitHub) with a token, not an AWS user or service.
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+
+    principals {
+      type        = "Federated"                                       # an identity provider, not an AWS account
+      identifiers = [data.aws_iam_openid_connect_provider.github.arn] # GitHub's
+    }
+
+    # The token is meant for AWS STS.
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:aud"
+      values   = ["sts.amazonaws.com"]
+    }
+
+    # Which repository and which situation. With a GitHub environment, `sub` ends in :environment:<name>.
+    # Without this condition, ANY repository on GitHub could assume the role.
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:sub"
+      values   = ["${var.github_oidc_subject_prefix}:environment:${var.github_environment}"]
+    }
+  }
+}
+
+# ---------- GitHub Actions: the frontend upload ----------
+resource "aws_iam_role" "github_frontend" {
+  name               = "${var.project_name}-gha-frontend"                    # the role's name
+  assume_role_policy = data.aws_iam_policy_document.github_deploy_trust.json # only this repo's production jobs
+}
+
+data "aws_iam_policy_document" "github_frontend" {
+  # aws s3 sync lists the bucket to see what is already there (and what to delete with --delete).
+  statement {
+    sid       = "ListTheBucket"
+    actions   = ["s3:ListBucket"]
+    resources = [aws_s3_bucket.frontend.arn] # the bucket itself: listing is a bucket action
+  }
+
+  # Upload and delete files: only in this bucket.
+  statement {
+    sid       = "WriteTheFiles"
+    actions   = ["s3:PutObject", "s3:DeleteObject"]
+    resources = ["${aws_s3_bucket.frontend.arn}/*"] # the objects in it: /* after the bucket's ARN
+  }
+
+  # config.json is Terraform's (frontend.tf): the deploy may neither overwrite nor delete it, even by mistake
+  # (an `aws s3 sync --delete` without the --exclude). An explicit Deny wins over the Allow above.
+  statement {
+    sid       = "NotTheConfig"
+    effect    = "Deny"
+    actions   = ["s3:PutObject", "s3:DeleteObject"]
+    resources = ["${aws_s3_bucket.frontend.arn}/config.json"]
+  }
+
+  # After an upload: tell CloudFront to drop its cached index.html (and wait until it did).
+  statement {
+    sid       = "RefreshTheCache"
+    actions   = ["cloudfront:CreateInvalidation", "cloudfront:GetInvalidation"]
+    resources = [aws_cloudfront_distribution.frontend.arn] # this distribution only
+  }
+}
+
+# An inline policy: it belongs to this one role and is deleted with it (like the template's ecr-push).
+resource "aws_iam_role_policy" "github_frontend" {
+  name   = "frontend-deploy"
+  role   = aws_iam_role.github_frontend.id
+  policy = data.aws_iam_policy_document.github_frontend.json
+}
+
+# ---------- External Secrets: read the app's secrets (Pod Identity) ----------
+locals {
+  # The app's namespace: the ApplicationSet makes it from the folder k8s/apps/<project> (phase E).
+  app_namespace = var.project_name
+
+  # Where External Secrets runs: external-secrets.tf installs it with exactly these names.
+  # The association below gives the role to this ServiceAccount in this namespace.
+  external_secrets_namespace       = "external-secrets"
+  external_secrets_service_account = "external-secrets"
+}
+
+data "aws_iam_policy_document" "external_secrets" {
+  # Read the app's four secrets (secrets.tf). Nothing else: not another project's, not the platform's.
+  statement {
+    sid     = "ReadTheAppSecrets"
+    actions = ["secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"] # read only
+    resources = [
+      aws_secretsmanager_secret.db_admin.arn, # timeledger/db-admin
+      aws_secretsmanager_secret.db_owner.arn, # timeledger/db-owner
+      aws_secretsmanager_secret.db_app.arn,   # timeledger/db-app
+      aws_secretsmanager_secret.config.arn,   # timeledger/config
+    ]
+  }
+}
+
+# The template's shared module: the Pod Identity trust, the role, the policy and the association.
+module "external_secrets_role" {
+  source = "../modules/pod-identity-role"
+
+  name = "${var.project_name}-external-secrets" # the IAM role's name
+
+  permissions = {
+    policies = {
+      read-secrets = data.aws_iam_policy_document.external_secrets.json # the policy above
+    }
+  }
+
+  association = {
+    cluster_name    = var.cluster_name
+    namespace       = local.external_secrets_namespace
+    service_account = local.external_secrets_service_account
+  }
+}
+```
+
+`terraform/app/secrets.tf`
+
+```hcl
+# ==========================================================================================
+# The app's secrets in AWS Secrets Manager, under FIXED names: the ExternalSecrets in git (Argo CD)
+# refer to them by name, so git holds no ARN and no account id. Terraform generates the passwords but
+# NEVER keeps them: an ephemeral value goes through a write-only argument, so it is in no plan and no state.
+#
+# One secret per identity, so each process gets only its own (the app's rule, apps/api/README.md):
+#
+#   timeledger/db-admin   PGUSER, PGPASSWORD                                  only the bootstrap Job (the RDS master user)
+#   timeledger/db-owner   TIMELEDGER_DB_OWNER_USER, TIMELEDGER_DB_OWNER_PASSWORD   only the migrate Job (runs Flyway)
+#   timeledger/db-app     TIMELEDGER_DB_USER, TIMELEDGER_DB_PASSWORD          the API (migrate reads the user name only)
+#   timeledger/config     TIMELEDGER_DB_* (address, TLS, pool), TIMELEDGER_AUTH_*, TIMELEDGER_TRUSTED_PROXIES   not secret
+# ==========================================================================================
+
+locals {
+  # The two roles bootstrap.sql creates. Fixed names: the migrations grant table rights to the app role by
+  # this name (migrate's TIMELEDGER_DB_USER), and they are no secret.
+  db_owner_role = "timeledger_owner"
+  db_app_role   = "timeledger_app"
+
+  # Where the pods find the RDS CA bundle (phase E mounts it there from a ConfigMap): the API and the Jobs
+  # check the database's certificate against it (verify-full).
+  rds_ca_path = "/etc/timeledger/rds-ca/global-bundle.pem"
+}
+
+# The three passwords: generated in the apply, forgotten right after it ("ephemeral").
+# Letters and digits only: nothing to escape anywhere (a JDBC URL, a shell, the RDS rules on / @ " and spaces).
+ephemeral "random_password" "db_admin" {
+  length  = 40    # about 238 bits: far beyond guessing
+  special = false # letters and digits only
+}
+
+ephemeral "random_password" "db_owner" {
+  length  = 40
+  special = false
+}
+
+ephemeral "random_password" "db_app" {
+  length  = 40
+  special = false
+}
+
+# ---------- timeledger/db-admin: the master user, for the bootstrap Job only ----------
+resource "aws_secretsmanager_secret" "db_admin" {
+  name        = "${var.project_name}/db-admin"                                # the fixed name the ExternalSecret uses
+  description = "The RDS master user: only the bootstrap Job (roles, schema)" # shown in the console
+
+  # A lab: deleted at once on destroy. The default 30-day recovery window would keep the name taken,
+  # and the next build would fail ("a secret with this name is already scheduled for deletion").
+  recovery_window_in_days = 0
+}
+
+resource "aws_secretsmanager_secret_version" "db_admin" {
+  secret_id = aws_secretsmanager_secret.db_admin.id
+
+  # psql's own variable names: the Job runs psql with them, nothing to map.
+  secret_string_wo = jsonencode({
+    PGUSER     = aws_db_instance.this.username             # timeledger_admin
+    PGPASSWORD = ephemeral.random_password.db_admin.result # the SAME value as password_wo in database.tf
+  })
+  secret_string_wo_version = var.db_password_version # written only when this number changes (or on create)
+
+  lifecycle {
+    # Terraform cannot see a write-only value drift. If the database is rebuilt, it gets the password of
+    # THAT apply: this version is rebuilt with it in the same apply, so the two can never differ.
+    replace_triggered_by = [aws_db_instance.this.id]
+  }
+}
+
+# ---------- timeledger/db-owner: the owner role, for the migrate Job only ----------
+# No replace_triggered_by here: the role lives inside the database, and the bootstrap Job sets its password
+# from this secret on every sync. A rebuilt database gets the role back with the same password.
+resource "aws_secretsmanager_secret" "db_owner" {
+  name                    = "${var.project_name}/db-owner"
+  description             = "The owner role: only the migrate Job (Flyway)"
+  recovery_window_in_days = 0
+}
+
+resource "aws_secretsmanager_secret_version" "db_owner" {
+  secret_id = aws_secretsmanager_secret.db_owner.id
+
+  secret_string_wo = jsonencode({
+    TIMELEDGER_DB_OWNER_USER     = local.db_owner_role
+    TIMELEDGER_DB_OWNER_PASSWORD = ephemeral.random_password.db_owner.result
+  })
+  secret_string_wo_version = var.db_password_version # a rotation: raise it, apply, and the next sync's bootstrap sets it
+}
+
+# ---------- timeledger/db-app: the app role, for the API ----------
+resource "aws_secretsmanager_secret" "db_app" {
+  name                    = "${var.project_name}/db-app"
+  description             = "The app role: the API (row-level security applies to it)"
+  recovery_window_in_days = 0
+}
+
+resource "aws_secretsmanager_secret_version" "db_app" {
+  secret_id = aws_secretsmanager_secret.db_app.id
+
+  secret_string_wo = jsonencode({
+    TIMELEDGER_DB_USER     = local.db_app_role
+    TIMELEDGER_DB_PASSWORD = ephemeral.random_password.db_app.result
+  })
+  secret_string_wo_version = var.db_password_version
+}
+
+# ---------- timeledger/config: the settings from Terraform ----------
+# Not secret, but made here and specific to this build (the database's host name, the user pool's id). External
+# Secrets brings them into the pods like the secrets. Each ExternalSecret takes only the keys its process needs
+# (phase E): the TIMELEDGER_AUTH_* settings only the API.
+resource "aws_secretsmanager_secret" "config" {
+  name                    = "${var.project_name}/config"
+  description             = "The app's settings from Terraform (the database's address, TLS)"
+  recovery_window_in_days = 0
+}
+
+resource "aws_secretsmanager_secret_version" "config" {
+  secret_id = aws_secretsmanager_secret.config.id
+
+  # A normal (not write-only) value: nothing secret, so it may be in the state, and Terraform updates it
+  # whenever one of the values changes.
+  secret_string = jsonencode({
+    TIMELEDGER_DB_HOST        = aws_db_instance.this.address        # the database's private DNS name
+    TIMELEDGER_DB_PORT        = tostring(aws_db_instance.this.port) # 5432, as text: environment variables are text
+    TIMELEDGER_DB_NAME        = aws_db_instance.this.db_name        # timeledger
+    TIMELEDGER_DB_SSLMODE     = "verify-full"                       # TLS, the certificate AND the host name checked
+    TIMELEDGER_DB_SSLROOTCERT = local.rds_ca_path                   # the RDS CA bundle, mounted in phase E
+    TIMELEDGER_DB_POOLSIZE    = tostring(var.db_pool_size)          # connections per API pod
+
+    # The identity provider (identity.tf): the API checks every token against these.
+    TIMELEDGER_AUTH_ISSUER       = local.cognito_issuer                            # the exact `iss`
+    TIMELEDGER_AUTH_JWKS_URI     = "${local.cognito_issuer}/.well-known/jwks.json" # the public keys
+    TIMELEDGER_AUTH_CLIENT_ID    = aws_cognito_user_pool_client.web.id             # tokens of other clients are refused
+    TIMELEDGER_AUTH_CLIENT_CLAIM = "client_id"                                     # Cognito's access tokens have no azp
+    TIMELEDGER_AUTH_TENANT_CLAIM = local.tenant_claim                              # the claim the trigger writes
+
+    # Whose X-Forwarded-For the API believes: the VPC (the Gateway's Envoy pods and CloudFront's VPC origin are in
+    # it). Narrower than the app's default (every private range). Checked live in phase H.
+    TIMELEDGER_TRUSTED_PROXIES = data.aws_vpc.this.cidr_block
+  })
+}
+```

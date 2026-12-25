@@ -10,11 +10,13 @@ documented there.
 | Document                                     | What it answers                                                                                                                |
 | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | [../README.md](../README.md)                 | **what** the project is, and **how to run it on AWS**, step by step, with the checks                                           |
+| [architecture.md](architecture.md)           | **what connects to what, and where it runs**: diagrams of the parts, the network, the sign-in and the secrets                  |
 | [project-notes.md](project-notes.md)         | **every step** of the project in order: the decisions with their alternatives, how each part works, the code with its comments |
 | [project-questions.md](project-questions.md) | the **check questions** of every phase, with their answers ("The trap" where the first guess was wrong)                        |
 | [app-history.md](app-history.md)             | **where the application came from**: the copy from its own repository, and every later copy                                    |
 
-**Reading order:** the README for the big picture, then the notes phase by phase. After a phase, its questions in
+**Reading order:** the README for the big picture, `architecture.md` for the parts and how they connect, then the
+notes phase by phase. After a phase, its questions in
 `project-questions.md`: try to answer before opening an answer.
 
 ## The application (its own repository)

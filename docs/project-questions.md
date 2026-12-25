@@ -11,6 +11,7 @@ wrong, a line "**The trap**" says what it missed. The notes of each phase are in
 3. [Phase B: the settings](#3-phase-b-the-settings)
 
 4. [Phase C1: the database and its secrets](#4-phase-c1-the-database-and-its-secrets)
+5. [Phase C2: sign-in and the frontend](#5-phase-c2-sign-in-and-the-frontend)
 
 ## 1. Phase 0: the repository
 
@@ -169,5 +170,66 @@ whole database, row-level security included.
 `auto_minor_version_upgrade` lets AWS move the database to 18.8 in a maintenance window. With `"18.7"` in the code,
 every later plan would want to go back, or fail: a downgrade is not possible. With `"18"`, Terraform accepts any
 18.x, and `engine_version_actual` shows which one runs.
+
+</details>
+
+## 5. Phase C2: sign-in and the frontend
+
+Notes: "Phase C2: sign-in (Cognito), the frontend (S3 + CloudFront), the deploy role"
+
+**5.1** Locally, `{identity-provider}` in the CSP becomes one origin; on AWS, two. Why?
+
+<details><summary>Answer</summary>
+
+Keycloak serves the discovery document, the keys and the token endpoint from one origin. Cognito splits them: the
+issuer (`cognito-idp.<region>.amazonaws.com`) has the discovery document and the keys, the sign-in domain
+(`<prefix>.auth.<region>.amazoncognito.com`) has `/oauth2/token`. The browser calls both with `fetch`, so
+`connect-src` must allow both.
+
+**The trap:** the sign-in page itself is a navigation, not a `fetch`, so it works. Only the token request after it
+is blocked, and the app looks as if the sign-in "did not finish".
+
+</details>
+
+**5.2** Why is `custom:tenant_id` immutable, and what happens if the schema has to change?
+
+<details><summary>Answer</summary>
+
+Immutable: written once, at creation, then nobody can change it, an administrator neither. So no API call can move a
+user into another company's data. A user pool's schema attributes can never be changed or removed: any change to a
+`schema` block means a new user pool, and every user is gone.
+
+**The trap:** `terraform plan` shows it as "must be replaced", one line among many. Read every replace of a user pool.
+
+</details>
+
+**5.3** The deploy workflow will skip `config.json` anyway. Why does its role also have an explicit `Deny` on it?
+
+<details><summary>Answer</summary>
+
+Least privilege, and a guard against one wrong flag: an `aws s3 sync --delete` without `--exclude config.json` would
+delete Terraform's file, or upload the build's own one, which points to the local Keycloak. The app would then fail
+to sign anyone in. An explicit `Deny` beats any `Allow`, so the mistake is refused instead of deployed.
+
+</details>
+
+**5.4** Why must the trigger be event version 2 (`V2_0`)?
+
+<details><summary>Answer</summary>
+
+Version 1 can change only the ID token. The API reads only access tokens (it refuses ID tokens on purpose: they are
+meant for the client, not for an API), so the tenant must be in the access token. Version 2 can change it, and it
+needs the Essentials tier.
+
+</details>
+
+**5.5** The app client needs CloudFront's address, and CloudFront's headers need Cognito. Why is this not a
+dependency cycle?
+
+<details><summary>Answer</summary>
+
+CloudFront's headers need the Cognito **domain**, not the app client. The chain is user pool → domain → headers
+policy → distribution → app client. A cycle would come only if the distribution needed the client (for example the
+client id in a header).
 
 </details>
