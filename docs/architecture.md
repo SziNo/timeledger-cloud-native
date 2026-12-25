@@ -4,8 +4,8 @@ The project's infrastructure on one page: the parts, the network they live in, a
 reasons behind each part are in [project-notes.md](project-notes.md), phase by phase; the platform underneath (the
 cluster, Karpenter, the Gateway, Argo CD) is explained in the template's guides.
 
-**Status:** written up to phase E (Terraform and the manifests; nothing applied yet). The parts marked _(F)_ or
-_(G)_ come in that phase; this page is updated with them.
+**Status:** written up to phase F (Terraform, the manifests, the deploy workflows; nothing applied yet). The
+parts marked _(G)_ come in that phase; this page is updated with them.
 
 ## The big picture
 
@@ -56,8 +56,8 @@ flowchart TB
 flowchart TB
   subgraph github["GitHub"]
     repo["Repository<br/>k8s/apps, apps/"]
-    actions["GitHub Actions (F)"]
-    ghcr["GHCR: the API image (F)"]
+    actions["GitHub Actions"]
+    ghcr["GHCR: the API image"]
   end
 
   subgraph regional["AWS, eu-west-1: outside the VPC"]

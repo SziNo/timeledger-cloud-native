@@ -14,6 +14,7 @@ wrong, a line "**The trap**" says what it missed. The notes of each phase are in
 5. [Phase C2: sign-in and the frontend](#5-phase-c2-sign-in-and-the-frontend)
 6. [Phase D: the scripts know the app root](#6-phase-d-the-scripts-know-the-app-root)
 7. [Phase E: the manifests](#7-phase-e-the-manifests)
+8. [Phase F: the deploy](#8-phase-f-the-deploy)
 
 ## 1. Phase 0: the repository
 
@@ -331,5 +332,52 @@ gives five seconds.
 A step in `app-ci.yml` compares the two files byte by byte (`cmp`) and fails the pull request if they differ; it
 compares the PostgreSQL image pin of the Job with the compose file the same way. A copy without a check is a bug
 waiting to happen; a copy with one is a deliberate trade for Kustomize's "files only from this folder" rule.
+
+</details>
+
+## 8. Phase F: the deploy
+
+Notes: "Phase F: the deploy"
+
+**8.1** Why can the deploy workflow not open the tag pull request with its own `GITHUB_TOKEN`?
+
+<details><summary>Answer</summary>
+
+A pull request (or push) made with `GITHUB_TOKEN` starts no workflow: GitHub's guard against endless loops. The
+required checks would never run, and the ruleset would keep the pull request waiting for ever. The App's token is
+another identity, so its pull request runs the checks like anyone's.
+
+**The trap:** it looks like a permissions problem ("give the token `pull-requests: write`"), but the pull request
+does get created; it just never gets its checks.
+
+</details>
+
+**8.2** How do you roll back a bad backend deploy, and what does not roll back?
+
+<details><summary>Answer</summary>
+
+`git revert` the bot's commit (through a pull request): the old tag is back in git, Argo CD deploys the old image.
+The database does not roll back: the migrations have already run. That is why they only expand (add a column, never
+drop or rename one in the same release), so the old code still works on the new schema.
+
+</details>
+
+**8.3** Why is `config.json` excluded from every `aws s3 sync`, when the role is not even allowed to write it?
+
+<details><summary>Answer</summary>
+
+Two guards for one mistake. Without the exclude, the sync would try to upload the build's own `config.json` (the
+local Keycloak) and to delete Terraform's with `--delete`; the explicit Deny would refuse it and fail the deploy. With
+the exclude, the deploy works, and the Deny only catches someone's future change to the workflow.
+
+</details>
+
+**8.4** The frontend's hashed files are uploaded twice, once at the start and once at the end. Why?
+
+<details><summary>Answer</summary>
+
+The first upload adds the new hashed files without deleting anything; then the new `index.html` (which names them)
+goes up; only the last upload deletes the old hashed files. A browser that loads the new `index.html` always finds
+its files, and one that still has the old `index.html` keeps working until the very end.
 
 </details>

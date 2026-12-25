@@ -2358,3 +2358,383 @@ spec:
         key: timeledger/db-app
         property: TIMELEDGER_DB_PASSWORD
 ```
+
+---
+
+## Phase F: the deploy
+
+### What was done
+
+- **A GitHub App, `szino-tl-deploy-bot`** (made by Szino in the browser, steps below): the identity that writes a new
+  image tag into git. Two rights only (Contents and Pull requests: write), installed on this repository only, no
+  webhook. Its client id is the repository variable `DEPLOY_BOT_CLIENT_ID` (not secret), its private key the secret
+  `DEPLOY_BOT_PRIVATE_KEY`, set from the downloaded file with `gh secret set ... <` (never shown), the file deleted at
+  once.
+- **`deploy-api.yml`:** on a merge that changes `apps/api`: the image built like `app-ci`'s `app-image` (the Maven
+  caches as build contexts), **the app's smoke test on this very image**, the push to GHCR, then the bot's pull
+  request with the new tag in `k8s/apps/timeledger/kustomization.yaml`, merged by auto-merge when the checks are green.
+  Argo CD does the rest.
+- **`deploy-frontend.yml`:** on a merge that changes `apps/frontend`, in the `production` environment: the Angular
+  build, the security headers' check (no inline script), the upload to S3 **without `config.json`**, the CloudFront
+  invalidation.
+- **`scripts/github-setup.sh`:** sets the merge settings itself (squash only, auto-merge, branches deleted after the
+  merge). They were set by hand after phase A; now a new run of the script keeps them.
+- **Dependabot:** the `terraform/app` root too.
+- **`docs/architecture.md`:** the status says phase F.
+
+Copied from Feedback Insights' phase F and changed: one kustomization (no one-off Job folder yet), the image built
+the app's way, the smoke test before the push, the frontend's hashed file names (Angular's `main-<hash>.js`, not
+Vite's `assets/`), `config.json` left out of every upload.
+
+### How a backend change reaches the cluster
+
+```text
+a pull request changing apps/api, merged
+  └─ deploy-api / image   build, smoke test, push ghcr.io/szino/timeledger-cloud-native/api:<sha>   (GITHUB_TOKEN)
+  └─ deploy-api / bump    the bot: branch deploy/api-<sha>, newTag = <sha>, a pull request, auto-merge  (the App's token)
+       └─ the 9 required checks run on it -> green -> the ruleset merges it
+            └─ Argo CD sees the commit: wave -3 (secrets), -2 bootstrap, -1 migrate, 0 the API rolls over
+```
+
+Nobody and nothing outside the cluster holds a right on the cluster. Rolling back is the same path backwards: a
+`git revert` of the bot's commit (a pull request), and Argo CD deploys the previous tag. A migration is not rolled
+back: that is why migrations only expand (the app's rule).
+
+### Why: the decisions
+
+| Decision                    | Chosen                                                                       | Rejected, and why                                                                                                                                                                                                   |
+| --------------------------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| who writes the tag into git | **a GitHub App** (the bot), through a pull request with auto-merge           | `GITHUB_TOKEN`: its pull request starts no workflow, the required checks never run. A personal token: long-lived, Szino's name on every deploy. A ruleset bypass for the bot: a token that pushes to main unchecked |
+| one bot per repository      | **a new App** for this repository                                            | Feedback Insights' bot installed here too: one leaked key would then reach both repositories                                                                                                                        |
+| the token                   | `create-github-app-token`, narrowed to this repository and the two rights    | the private key used directly: a key is forever, a token lasts an hour and is revoked at the end of the job                                                                                                         |
+| test before the push        | **the app's smoke test on the built image**                                  | trusting the pull request's `app-image` job: it tested the same code, not this build (a new base image may have come in between)                                                                                    |
+| the frontend's caching      | hashed files a year (`immutable`), the rest `no-cache`, then an invalidation | one rule for all: either stale pages or every file fetched again                                                                                                                                                    |
+| `config.json`               | **excluded from every upload**                                               | uploading the build's own: it points to the local Keycloak, and nobody could sign in. The role's explicit Deny (C2) is the second guard                                                                             |
+| the frontend's approval     | the `production` environment: Szino approves                                 | none: the role can change what every visitor loads                                                                                                                                                                  |
+
+**The first deploy happens at the merge of this phase.** `deploy-api.yml` runs on a change of itself too, so the merge
+builds the first image and opens the first deploy pull request, before any AWS exists. So the bot must exist before
+the merge. Argo CD is not running yet, which is fine: git is ready for phase H. `deploy-frontend.yml` is skipped
+until `CI_AWS_ENABLED` is `true` (set by `github-ci-secrets.sh` once the lab is built).
+
+**The package's visibility.** The cluster pulls the image without credentials, so the GHCR package must be public:
+checked after the first build, and changed once in the browser if needed (the package's settings, "Change
+visibility").
+
+### The bot, step by step (done once, in the browser)
+
+1. The pre-filled form (GitHub reads the settings from the URL):
+   <https://github.com/settings/apps/new?name=szino-tl-deploy-bot&description=Writes+the+new+image+tag+into+timeledger-cloud-native+(deploy-api.yml)&url=https%3A%2F%2Fgithub.com%2FSziNo%2Ftimeledger-cloud-native&public=false&webhook_active=false&contents=write&pull_requests=write&metadata=read>.
+   It sets the name, the homepage, **Webhook: Active off**, and the two rights below; check them before creating.
+2. Repository permissions: **Contents: Read and write**, **Pull requests: Read and write** (Metadata: read-only comes
+   with them). Nothing else. "Only on this account".
+3. Create; on the App's page: **Generate a private key** (a `.pem` file is downloaded), note the **Client ID**.
+4. **Install App** → only select repositories → `timeledger-cloud-native`.
+5. In the terminal: the client id into a variable, the key file into a secret, the file deleted (commands in the
+   chat; the key is never shown or pasted).
+
+### Checked
+
+- `actionlint` 1.7.12 and `zizmor` 1.33.1 (offline) on both workflows: no findings;
+- `bash -n` and `shellcheck` on `github-setup.sh`;
+- not yet: a real run (after this merge: the image and the bot's pull request; the frontend in phase H).
+
+### The code, with its comments
+
+`.github/workflows/deploy-api.yml`
+
+```yaml
+# The backend's deploy, the GitOps way: this workflow never touches the cluster.
+#
+#   a merge into main that changes apps/api
+#     -> image: build it (as app-ci's app-image does), smoke-test it, push it to GHCR as
+#               ghcr.io/<owner>/<repo>/api:<commit SHA>
+#     -> bump:  the deploy bot (a GitHub App) opens a pull request that writes the SHA into
+#               k8s/apps/timeledger/kustomization.yaml and turns on auto-merge
+#     -> the required checks run on it, the ruleset merges it, Argo CD sees the new tag in git and syncs:
+#        the bootstrap and the migration (Sync hooks), then the API rolls over to the new image.
+#
+# Why a GitHub App and not the workflow's own GITHUB_TOKEN: main takes only pull requests with green checks, and a
+# pull request opened with GITHUB_TOKEN starts no workflow (GitHub's guard against loops), so the checks would never
+# run and it would wait for ever. The App's token is a different identity: its pull request runs the checks.
+# The bot's pull request changes only k8s/, so it starts no new image build: no loop.
+name: deploy-api
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - apps/api/**
+      - .github/workflows/deploy-api.yml # a change of this workflow is tried at once
+  workflow_dispatch: # by hand: the first deploy of a fresh lab (gh workflow run deploy-api.yml)
+
+# No permissions by default; each job asks only for what it needs.
+permissions: {}
+
+# One deploy at a time, the newest wins: an older run still in progress is cancelled. Its image may be pushed, but
+# only the newest SHA gets a pull request (and the bump job closes older open ones).
+concurrency:
+  group: deploy-api
+  cancel-in-progress: true
+
+jobs:
+  image:
+    name: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write # push to GHCR with GITHUB_TOKEN: no AWS role, no other secret
+    outputs:
+      image: ${{ steps.name.outputs.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Tag = the commit SHA: a fixed tag, never latest, so git always says which image runs.
+      - name: Image name, and whether it exists
+        id: name
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          # GHCR names must be lowercase (SziNo -> szino)
+          image="ghcr.io/${REPOSITORY,,}/api:$SHA"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+          # A re-run of the same commit: the image is already there, nothing to build
+          if docker manifest inspect "$image" > /dev/null 2>&1; then
+            echo "Image $image already exists: nothing to build"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The same build as app-ci's app-image job (the Maven caches as build contexts: Maven Central answers 429 to
+      # runners that download everything, the A9 lesson).
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.name.outputs.exists != 'true'
+        with:
+          path: ~/.m2/wrapper
+          key: maven-wrapper-${{ hashFiles('apps/api/.mvn/wrapper/maven-wrapper.properties') }}
+      - name: Download the Maven Wrapper's Maven
+        if: steps.name.outputs.exists != 'true'
+        working-directory: apps/api
+        run: ./mvnw --batch-mode --version
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.name.outputs.exists != 'true'
+        with:
+          path: ~/.m2/repository
+          key: maven-repo-${{ hashFiles('apps/api/pom.xml') }}
+          restore-keys: maven-repo-
+      - name: The Maven repository folder exists
+        if: steps.name.outputs.exists != 'true'
+        run: mkdir -p ~/.m2/repository
+
+      - name: Build
+        if: steps.name.outputs.exists != 'true'
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: >-
+          docker buildx build --platform linux/amd64 --load
+          --build-context "mvnw-dists=$HOME/.m2/wrapper/dists"
+          --build-context "maven-repo=$HOME/.m2/repository"
+          --build-arg "GIT_COMMIT=${SHA::7}"
+          --label "org.opencontainers.image.source=https://github.com/$REPOSITORY"
+          --label "org.opencontainers.image.revision=$SHA"
+          --tag "$IMAGE" apps/api
+
+      # Only an image that passed the app's own smoke test is pushed (it starts, answers, stops in time, runs as
+      # 10001 on a read-only root filesystem). The pull request's app-image job tested the same code; this tests
+      # THIS build.
+      - name: Smoke test
+        if: steps.name.outputs.exists != 'true'
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+          SHA: ${{ github.sha }}
+        run: apps/api/scripts/smoke-test.sh "$IMAGE" "${SHA::7}"
+
+      - name: Push
+        if: steps.name.outputs.exists != 'true'
+        env:
+          IMAGE: ${{ steps.name.outputs.image }}
+        run: |
+          docker push "$IMAGE"
+          echo "### Pushed \`$IMAGE\`" >> "$GITHUB_STEP_SUMMARY"
+
+  bump:
+    name: bump
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {} # everything below is done with the deploy bot's own token, not GITHUB_TOKEN
+    steps:
+      # A token of the deploy bot: valid for an hour, for THIS repository only, and narrowed to the two rights the
+      # bump needs (the App itself has no more either). It is revoked at the end of the job.
+      - name: Deploy bot token
+        id: bot
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.DEPLOY_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.DEPLOY_BOT_PRIVATE_KEY }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write # a branch and a commit
+          permission-pull-requests: write # the pull request and its auto-merge
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main # the newest main, not the commit that started the run: the bump goes on top of it
+          token: ${{ steps.bot.outputs.token }}
+          persist-credentials: false # the token is given to git push below, not left in .git/config
+
+      - name: Write the new tag
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          # yq (on the runner) edits the YAML in place and keeps the comments
+          file=k8s/apps/timeledger/kustomization.yaml
+          yq -i '(.images[] | select(.name == "api")).newTag = strenv(SHA)' "$file"
+          grep -n "newTag:" "$file"
+          if git diff --quiet; then
+            echo "The tag is already $SHA: nothing to deploy"
+            echo "unchanged=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Open the pull request, auto-merge
+        if: env.unchanged != 'true'
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          BOT_SLUG: ${{ steps.bot.outputs.app-slug }}
+          IMAGE: ${{ needs.image.outputs.image }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          short=${SHA:0:7}
+          branch="deploy/api-$short"
+
+          # Older deploy pull requests still open (a previous run not merged yet): closed, this one replaces them.
+          # Otherwise they would conflict on the same line once this one is merged.
+          gh pr list --repo "$REPOSITORY" --state open --json number,headRefName \
+            --jq '.[] | select(.headRefName | startswith("deploy/api-")) | .number' \
+            | while read -r number; do
+                gh pr close "$number" --repo "$REPOSITORY" --delete-branch --comment "Replaced by the deploy of $short."
+              done
+
+          # The commit's author: the bot's own account (<id>+<slug>[bot]), so git log shows who changed the tag
+          bot_id=$(gh api "users/${BOT_SLUG}%5Bbot%5D" --jq .id)
+          git config user.name "${BOT_SLUG}[bot]"
+          git config user.email "${bot_id}+${BOT_SLUG}[bot]@users.noreply.github.com"
+
+          git switch -c "$branch"
+          git commit -am "deploy: api $short"
+          # The token only for this push, through a header (as actions/checkout does), never in .git/config
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $auth" push origin "$branch"
+
+          url=$(gh pr create --repo "$REPOSITORY" --base main --head "$branch" \
+            --title "deploy: api $short" \
+            --body "Image \`$IMAGE\` (built from $SHA). Merged by auto-merge once the required checks are green; Argo CD then deploys it.")
+          gh pr merge "$url" --auto --squash --delete-branch
+          echo "### Deploy pull request: $url" >> "$GITHUB_STEP_SUMMARY"
+```
+
+`.github/workflows/deploy-frontend.yml`
+
+```yaml
+# The frontend's deploy: build the Angular app, upload it to the S3 bucket, tell CloudFront to fetch the new index.html.
+# Not GitOps: static files in a bucket are not a Kubernetes object, so Argo CD has nothing to do with them.
+# In the `production` environment: Szino approves every run, only main may run it, and only its jobs read the
+# frontend role, the bucket and the distribution (set by scripts/github-ci-secrets.sh after terraform/app's apply).
+#
+# config.json is NOT uploaded: the build's own one points to the local Keycloak. Terraform writes the bucket's
+# (terraform/app/frontend.tf: the Cognito issuer and client id), and the role may not change it (an explicit Deny).
+name: deploy-frontend
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - apps/frontend/**
+      - .github/workflows/deploy-frontend.yml
+  workflow_dispatch: # by hand: the first deploy of a fresh lab (gh workflow run deploy-frontend.yml)
+
+permissions: {}
+
+concurrency:
+  group: deploy-frontend
+  cancel-in-progress: false # an upload is never cut in half: the next one waits
+
+jobs:
+  frontend:
+    name: frontend
+    # Off until the lab is built and its values are in GitHub (scripts/github-ci-secrets.sh sets CI_AWS_ENABLED)
+    if: vars.CI_AWS_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: production # the approval; and the OIDC sub ends with :environment:production (the role's trust)
+    permissions:
+      contents: read
+      id-token: write # the OIDC token for AWS
+    defaults:
+      run:
+        working-directory: apps/frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: apps/frontend/.nvmrc # the same Node as app-ci
+
+      # The same build as app-ci's app-frontend job (the checks passed there), plus the security headers' check:
+      # the build must have no inline script (script-src 'self'), or CloudFront's CSP would block it.
+      - name: Build
+        run: |
+          npm ci
+          npx ng build
+          mkdir -p /tmp/edge
+          node scripts/security-headers.mjs dist/timeledger/browser /tmp/edge
+
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_FRONTEND_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: gha-frontend-${{ github.run_id }} # shows up in CloudTrail
+          mask-aws-account-id: true
+
+      # Two cache rules, three uploads:
+      #   hashed  main-<hash>.js, chunk-<hash>.js, styles-<hash>.css, media/: a new build has new names, so a
+      #           browser may keep them a year
+      #   the rest  index.html, favicon.ico: always asked again, so a new build is seen at once
+      # 1. the new hashed files first (nothing deleted), 2. the rest (an older build's other files deleted),
+      # 3. the hashed files again with --delete: the new index.html never points at a file already gone.
+      # config.json is excluded everywhere: --delete never deletes an excluded file.
+      - name: Upload to S3
+        env:
+          BUCKET: ${{ secrets.FRONTEND_BUCKET }}
+        run: |
+          dist=dist/timeledger/browser
+          hashed=(--exclude "*" --include "*-????????.js" --include "*-????????.css" --include "media/*")
+          aws s3 sync "$dist" "s3://$BUCKET" "${hashed[@]}" \
+            --cache-control "public, max-age=31536000, immutable"
+          aws s3 sync "$dist" "s3://$BUCKET" --delete \
+            --exclude "config.json" --exclude "*-????????.js" --exclude "*-????????.css" --exclude "media/*" \
+            --cache-control "no-cache"
+          aws s3 sync "$dist" "s3://$BUCKET" "${hashed[@]}" --delete \
+            --cache-control "public, max-age=31536000, immutable"
+
+      # The edge locations may hold the old index.html for a while: drop it, and wait until they did.
+      - name: Refresh CloudFront
+        env:
+          DISTRIBUTION: ${{ vars.CLOUDFRONT_DISTRIBUTION_ID }}
+        run: |
+          id=$(aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION" --paths "/index.html" "/" \
+            --query Invalidation.Id --output text)
+          aws cloudfront wait invalidation-completed --distribution-id "$DISTRIBUTION" --id "$id"
+          echo "### Frontend deployed (invalidation $id)" >> "$GITHUB_STEP_SUMMARY"
+```
