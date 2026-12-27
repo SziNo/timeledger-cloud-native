@@ -5,7 +5,9 @@
 #
 # The metrics: Spring Boot's http_server_requests_seconds_* (uri = the route template, never the raw path: the app's
 # own test), HikariCP's connection pool, and kube-state-metrics for the pods and the Jobs. Only /api routes count:
-# the management port's own requests are left out (uri=~"/api.*").
+# the management port's own requests are left out (uri=~"/api.*"). A request that Spring Security refuses before it
+# reaches a route (a 401 for a missing or bad token) is recorded with uri="UNKNOWN", so the 401 rule counts
+# uri=~"/api.*|UNKNOWN" (found in the live test: with "/api.*" alone the rule could never fire).
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -57,10 +59,10 @@ spec:
         # stays ready, the app's rule), or the client id / issuer in timeledger/config does not match the tokens.
         - alert: TimeledgerApiMostlyUnauthorized
           expr: |
-            sum(rate(http_server_requests_seconds_count{namespace="timeledger", uri=~"/api.*", status="401"}[5m]))
-              / clamp_min(sum(rate(http_server_requests_seconds_count{namespace="timeledger", uri=~"/api.*"}[5m])), 1e-9)
+            sum(rate(http_server_requests_seconds_count{namespace="timeledger", uri=~"/api.*|UNKNOWN", status="401"}[5m]))
+              / clamp_min(sum(rate(http_server_requests_seconds_count{namespace="timeledger", uri=~"/api.*|UNKNOWN"}[5m])), 1e-9)
               > 0.5
-            and sum(rate(http_server_requests_seconds_count{namespace="timeledger", uri=~"/api.*"}[5m])) > 0.1
+            and sum(rate(http_server_requests_seconds_count{namespace="timeledger", uri=~"/api.*|UNKNOWN"}[5m])) > 0.1
           for: 5m
           labels:
             severity: warning
