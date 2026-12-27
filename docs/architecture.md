@@ -4,8 +4,9 @@ The project's infrastructure on one page: the parts, the network they live in, a
 reasons behind each part are in [project-notes.md](project-notes.md), phase by phase; the platform underneath (the
 cluster, Karpenter, the Gateway, Argo CD) is explained in the template's guides.
 
-**Status:** written up to phase G (Terraform, the manifests, the deploy workflows, the alerts and the dashboard;
-nothing applied yet). The live test is phase H.
+**Status:** written up to phase H. Everything here was built and checked on AWS in the live test (2026-12-27):
+the 23 points of the checklist, the load test with Karpenter and the HPA, a deploy and a rollback, then the teardown
+([project-notes.md](project-notes.md), phase H).
 
 ## The big picture
 

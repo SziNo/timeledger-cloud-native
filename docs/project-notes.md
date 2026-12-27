@@ -3125,3 +3125,103 @@ sum by (uri, status) (rate(http_server_requests_seconds_count{namespace="timeled
 
 The 401 answers showed up only as `{status="401", uri="UNKNOWN"}`. The latency panels and the 5xx rule keep
 `uri=~"/api.*"` on purpose: a refused request takes no real work, so it would only pull the averages down.
+
+### The checklist, point by point
+
+Phase G's checklist (above), as it went on 2026-12-27. Every point passed; three of them found a bug first (the
+table above).
+
+| #   | What                                      | Result                                                                                                                                                                                   |
+| --- | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | the build, empty `ecr_repositories`       | infra: 43 resources in 14 minutes, `ecr_repository_urls = {}`                                                                                                                            |
+| 2   | Argo CD's first sync and the retry        | passed, but only at retry 9 of 10: the config secret got its value late, and External Secrets backed off (128 s, 256 s, ...). A force-sync of the ExternalSecrets fixed it at once       |
+| 3   | restricted PSA                            | the namespace has `enforce=restricted`; every pod admitted                                                                                                                               |
+| 4   | bootstrap and migration on RDS            | both Jobs complete in about 10 s, without a superuser                                                                                                                                    |
+| 5   | two API pods on two nodes                 | yes: Karpenter started a second node for the second pod (`minDomains: 2`)                                                                                                                |
+| 6   | the start on a real node                  | one "startup probe failed: connection refused" per pod (of the 20 the probe allows), then ready                                                                                          |
+| 7   | the frontend deploy                       | 53 s with the approval; `config.json` is Terraform's                                                                                                                                     |
+| 8   | the first tenant and admin                | create-tenant, `admin-create-user`, add-member; the sign-in works                                                                                                                        |
+| 9   | the access token's claims                 | `tenant_id`, `email`, a boolean `email_verified`, 300 s lifetime; the ID token has `custom:tenant_id`                                                                                    |
+| 10  | CSP                                       | the browser's console stays empty                                                                                                                                                        |
+| 11  | refresh token rotation                    | the app renews silently; an old refresh token is refused (`invalid_grant`). The frontend keeps tokens in memory only                                                                     |
+| 12  | the headers on CloudFront                 | CSP with both Cognito origins, HSTS, nosniff, no-referrer, Permissions-Policy; `/api/me` without a token: 401 with the same headers                                                      |
+| 13  | the client's IP                           | the request log has the browser's address: trusting the VPC's range is enough, no CloudFront ranges needed                                                                               |
+| 14  | Karpenter with more than two nodes        | under load: 2 new nodes (one per zone) in about a minute; after the load: consolidation, see below                                                                                       |
+| 15  | the HPA on real load                      | 2 to 6 pods (the maximum), CPU peak 139%; back to 2 exactly 10 minutes after the load (the scale-down window)                                                                            |
+| 16  | an alert fires                            | only after the fix (the third bug): Pending, then Firing after the 5 minutes of `for`                                                                                                    |
+| 17  | the dashboard                             | "Timeledger" in Grafana, panels with data; the load test is a clear wave                                                                                                                 |
+| 18  | `external-secrets` denied to Argo CD      | the AppProject denies it, and every other platform namespace; cluster-wide only `Namespace`                                                                                              |
+| 19  | a second deploy and a rollback            | about 9 minutes from the merge to the new version, no error; the rollback (`git revert` of the bot's commit) in 3 min 22 s, no image build. The old pods exit with 143 (a clean SIGTERM) |
+| 20  | the cost guardian's AI summary            | both e-mails arrived; the summary reads the numbers right                                                                                                                                |
+| 21  | the internal NLB, CloudFront's VPC origin | the NLB's scheme is `internal`; CloudFront reaches it through a VPC origin                                                                                                               |
+| 22  | the teardown                              | 21 min 27 s; then the cost guardian destroyed; a read-only check of every kind of resource found nothing left                                                                            |
+| 23  | the bill                                  | the next day                                                                                                                                                                             |
+
+### The load test (points 14 and 15)
+
+A k6 Job in the cluster, 60 virtual users for 4 minutes, two GETs each (`/api/me`, a week), straight to the API's
+Service:
+
+- **k6:** 434,819 requests, **0% failed**, about 1,800 requests a second, p95 of one iteration (two requests) 202 ms.
+- **HPA:** 2 to 6 pods; at 6 the CPU settled around 70%, so for this load `maxReplicas: 6` is the ceiling. Fine for a
+  demo; a real service would raise it.
+- **Spread:** 3 pods in each zone, 2-1-2-1 over the four apps nodes: `maxSkew: 1` works.
+- **Scale-down:** the HPA went back to 2 exactly 10 minutes after the load (`scaleDown` window 600 s). The two pods
+  left were one per zone.
+- **Consolidation:** about 10 minutes after the scale-down Karpenter deleted the two NEW nodes, one at a time (its
+  default disruption budget), each holding one API pod. The replacement pod was ready in 5-6 seconds, before the old
+  one stopped; the PDB kept at least one pod all the time. `consolidateAfter: 1m` does not mean "one minute later":
+  checking and simulating underused nodes takes longer.
+- Karpenter's log said "pod(s) have a preferred TopologySpreadConstraint which can prevent consolidation": the API's
+  zone rule (`ScheduleAnyway`) counts as a rule in its simulation. It did not block anything here.
+
+**The token for the load:** a browser token lives 5 minutes, about the length of the test. So the Job got a refresh
+token and exchanged it in k6's `setup()`, right before the load. One trap: the refresh token must come from its own
+sign-in (a private window, closed at once). The app in the browser renews with the same token, and with rotation the
+first use wins: the Job then gets `invalid_grant`.
+
+### Timings worth keeping
+
+| What                                                      | Time         |
+| --------------------------------------------------------- | ------------ |
+| infra (`apply-all.sh` step)                               | 14 min       |
+| a merge into main reaching the cluster (Argo CD's poll)   | 3 min 1 s    |
+| a backend change: merge to new version (image, bot, sync) | about 9 min  |
+| a rollback by `git revert` of the bot's commit            | 3 min 22 s   |
+| new nodes under load (Karpenter)                          | about 1 min  |
+| HPA back to the minimum after the load                    | 10 min       |
+| consolidation after the scale-down                        | about 10 min |
+| teardown                                                  | 21 min 27 s  |
+
+### Smaller things the live test showed
+
+- **The pods' `Error` on the way down:** Kubernetes shows any non-zero exit as `Error`. The exit code was 143
+  (128 + SIGTERM): the JVM stopped cleanly within the grace period. A SIGKILL would be 137. Nothing to fix.
+- **During a rolling update both versions answer** for a short time: a check that reads the version once can see the
+  new one, then the old one again. Not an outage: the API logged no 5xx.
+- **RDS picks its default minor:** `db_engine_version = "18"` gave 18.3, AWS's default minor at the time, not always
+  the newest one.
+- **The tagging API forgets late:** after the teardown it still listed deleted instances, volumes and the user pool.
+  Only a describe call per kind of resource tells what is really left.
+- **Grafana's password** is a Terraform output (`terraform -chdir=terraform/platform output -raw
+grafana_admin_password`); looking up the chart's Secret by label found nothing.
+- **The cost guardian's summary** gave a generic tip (use Spot), though Karpenter already runs on spot, and its
+  numbers are the whole shared account's, not this project's: a Bedrock line came from someone else.
+
+### What goes back into the template
+
+| Item                                                                                                    | Why                                                         |
+| ------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| the ApplicationSet's retry: no count limit, keep `maxDuration: 3m`                                      | the first sync passed at retry 9 of 10                      |
+| `apply-all.sh` force-syncs the ExternalSecrets after the app root                                       | External Secrets' backoff when a secret gets its value late |
+| an alert when an Argo CD application is not Synced/Healthy for 30 minutes                               | point 2 could have failed silently                          |
+| no `ecr-push` role when `ecr_repositories` is empty                                                     | a role nobody uses                                          |
+| VPC CNI prefix delegation, or a bigger smallest node                                                    | a medium node takes 17 pods; a platform node already had 14 |
+| the consolidation's timing and the preferred-spread note in the docs                                    | point 14                                                    |
+| a helper for Grafana (password + port-forward)                                                          | the label lookup failed                                     |
+| the Envoy Service named `public` on an internal NLB: rename or explain                                  | misleading                                                  |
+| the cost guardian: tell the model what runs (spot), say the costs are the account's, or filter by a tag | point 20                                                    |
+| a reusable k6 load Job with the token exchange in `setup()`                                             | points 14-15 took the longest because of the token          |
+| the read-only leftover check as a script                                                                | the tagging API forgets late                                |
+| "cause every alert once" in the guide; framework rejections carry `uri="UNKNOWN"`                       | the third bug                                               |
+| the live test's checklist as the platform's acceptance test                                             | the next project gets it ready-made                         |
