@@ -44,6 +44,9 @@ resource "aws_db_parameter_group" "this" {
   parameter {
     name  = "rds.force_ssl" # the RDS setting
     value = "1"             # 1 = ON: connections without TLS are refused
+    # AWS keeps this parameter as "pending-reboot"; with the provider's default ("immediate") every plan showed a
+    # change that changes nothing (seen in the live test). Already 1 by default since PostgreSQL 15: no reboot needed.
+    apply_method = "pending-reboot"
   }
 
   # A new family (an engine upgrade) needs a new group: the new one first, then the database moves to it.
