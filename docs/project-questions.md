@@ -504,3 +504,25 @@ refresh token first, so the copy was already used. The fix is a refresh token fr
 private window, closed right away), exchanged by the load test itself in k6's `setup()`.
 
 </details>
+
+## 11. Phase I: the README, the first admin
+
+**11.1** Why does `first-admin.sh` make the Cognito account last, after the two Jobs?
+
+<details><summary>Answer</summary>
+
+An account in Cognito with a tenant id but no member behind it signs in and is refused by the app. If a Job fails,
+the script stops before Cognito, and running it again is clean. The account last means: when it exists, the company
+and the member exist too. The same fact is the script's guard against a second run.
+
+</details>
+
+**11.2** The admin's e-mail address is marked verified without any mail. Is that safe?
+
+<details><summary>Answer</summary>
+
+Here, yes: only an administrator can create accounts (there is no sign-up page), and the administrator types the
+address. The app links an account to a member by a verified e-mail, so the flag must be `true`. In a real service the
+invited person would get Cognito's invitation and prove the address by signing in from it.
+
+</details>
