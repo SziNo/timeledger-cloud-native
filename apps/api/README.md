@@ -353,3 +353,5 @@ curl -s -o /dev/null -w '%{http_code}\n' localhost:8081/readyz
 ```
 
 The passwords here are for a local throw-away database only.
+
+The live test (phase H) shipped this line once, to prove the whole path: image build, deploy bot pull request, Argo CD sync, and a rollback with git revert.
