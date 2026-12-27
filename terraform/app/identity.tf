@@ -145,8 +145,11 @@ resource "aws_cognito_user_pool_client" "web" {
   callback_urls = [local.frontend_url]
   logout_urls   = [local.frontend_url]
 
-  # The app never sends passwords to Cognito's API itself (only the managed login pages do): only refreshing.
-  explicit_auth_flows = ["ALLOW_REFRESH_TOKEN_AUTH"]
+  # With refresh token rotation on, Cognito refuses ALLOW_REFRESH_TOKEN_AUTH ("not a permitted ExplicitAuthFlow when
+  # refresh token rotation is enabled", seen in the live test): the refresh goes through /oauth2/token (the managed
+  # login, what the frontend uses) or GetTokensFromRefreshToken. SRP sends no password; the managed login does not
+  # depend on this list.
+  explicit_auth_flows = ["ALLOW_USER_SRP_AUTH"]
 
   # The same lifetimes as Keycloak locally: a 5-minute access token, renewed in the background.
   access_token_validity  = 5
