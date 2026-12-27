@@ -439,3 +439,16 @@ after a delete). The ConfigMap lives only in the lab's cluster and goes with the
 `$(MEMBER_EMAIL)` into the argument itself, so no shell is needed in the container.
 
 </details>
+
+## 10. Phase H: the live test
+
+**10.1** Why did the 401 alert never fire, even with only bad tokens coming in?
+
+<details><summary>Answer</summary>
+
+Spring Security checks the token in a filter, before Spring MVC picks a route. Micrometer can only name the route
+once one is chosen, so a refused request is recorded with `uri="UNKNOWN"`. The rule filtered on `uri=~"/api.*"`,
+so it never saw a single 401. A rule can be valid PromQL and still watch nothing: the only real test is to cause
+the problem and see the alert fire.
+
+</details>
