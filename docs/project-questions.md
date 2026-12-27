@@ -452,3 +452,55 @@ so it never saw a single 401. A rule can be valid PromQL and still watch nothing
 the problem and see the alert fire.
 
 </details>
+
+**10.2** The first sync passed only at Argo CD's ninth retry. What was the chain, and what fixes it for good?
+
+<details><summary>Answer</summary>
+
+The app root's apply failed once (the Cognito bug), so the config secret in Secrets Manager got its value late. The
+ExternalSecret had already failed against an empty secret, and External Secrets waits longer after every failure
+(128 s, 256 s, ...). The Sync-hook Jobs need that Kubernetes Secret, so Argo CD's sync kept failing and retrying. Two
+fixes: Argo CD retries without a count limit (only the time between tries is capped), and `apply-all.sh` force-syncs
+the ExternalSecrets once the app root is applied.
+
+</details>
+
+**10.3** Why did Karpenter delete the two new nodes and keep the old ones?
+
+<details><summary>Answer</summary>
+
+It chooses the nodes that are cheapest to empty. The new ones held one API pod each; the old ones held the platform's
+pods (Argo CD, Prometheus, Loki with their EBS volumes, External Secrets). Moving one pod is less disruption than
+moving six or eight, and a pod with an EBS volume can only go to a node in the same zone.
+
+</details>
+
+**10.4** The pods went into `Error` when they stopped. Was the shutdown broken?
+
+<details><summary>Answer</summary>
+
+No. The exit code was 143, which is 128 + 15 (SIGTERM): the JVM ran its shutdown and stopped within the 35-second
+grace period. Kubernetes calls any non-zero exit `Error`. A pod killed after the grace period would show 137
+(SIGKILL), and that would need a fix.
+
+</details>
+
+**10.5** Why is the rollback a `git revert` of the bot's commit, and not `kubectl rollout undo`?
+
+<details><summary>Answer</summary>
+
+Git is the desired state: Argo CD would put the new tag back within minutes after a `rollout undo`. Reverting the
+bot's commit puts the previous tag in git, Argo CD syncs it, and no image is built because the commit changes only
+`k8s/`. It took 3 minutes 22 seconds, and the history shows who rolled back and when.
+
+</details>
+
+**10.6** The load test's token was refused with `invalid_grant`, though it was copied a minute earlier. Why?
+
+<details><summary>Answer</summary>
+
+Refresh token rotation: every refresh token works once. The app in the browser renewed its tokens with the same
+refresh token first, so the copy was already used. The fix is a refresh token from a sign-in nobody else uses (a
+private window, closed right away), exchanged by the load test itself in k6's `setup()`.
+
+</details>
