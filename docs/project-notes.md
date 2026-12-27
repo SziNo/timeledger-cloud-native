@@ -3110,11 +3110,11 @@ images:
 The live test (2026-12-27) ran the whole platform and the app on AWS. Three bugs showed up that no offline check
 could catch; each one is fixed in the repository.
 
-| Found | Why | Fix |
-|---|---|---|
-| Cognito refused the app client: `ALLOW_REFRESH_TOKEN_AUTH` is not allowed when refresh token rotation is on | With rotation, the refresh goes through `/oauth2/token` (or `GetTokensFromRefreshToken`), not through the refresh auth flow | `explicit_auth_flows = ["ALLOW_USER_SRP_AUTH"]` in `terraform/app/identity.tf` (PR #15) |
-| `terraform plan` showed a change on `rds.force_ssl` every time | AWS keeps this parameter as `pending-reboot`; the provider's default is `immediate` | `apply_method = "pending-reboot"` in `terraform/app/database.tf` (PR #15) |
-| The alert `TimeledgerApiMostlyUnauthorized` could never fire | Spring Security refuses a bad token before the request reaches a route, so the metric records it with `uri="UNKNOWN"`, not `/api/...`; the rule only counted `uri=~"/api.*"` | The 401 rule and the request-count panels count `uri=~"/api.*|UNKNOWN"` |
+| Found                                                                                                       | Why                                                                                                                                                                          | Fix                                                                                     |
+| ----------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Cognito refused the app client: `ALLOW_REFRESH_TOKEN_AUTH` is not allowed when refresh token rotation is on | With rotation, the refresh goes through `/oauth2/token` (or `GetTokensFromRefreshToken`), not through the refresh auth flow                                                  | `explicit_auth_flows = ["ALLOW_USER_SRP_AUTH"]` in `terraform/app/identity.tf` (PR #15) |
+| `terraform plan` showed a change on `rds.force_ssl` every time                                              | AWS keeps this parameter as `pending-reboot`; the provider's default is `immediate`                                                                                          | `apply_method = "pending-reboot"` in `terraform/app/database.tf` (PR #15)               |
+| The alert `TimeledgerApiMostlyUnauthorized` could never fire                                                | Spring Security refuses a bad token before the request reaches a route, so the metric records it with `uri="UNKNOWN"`, not `/api/...`; the rule only counted `uri=~"/api.*"` | The 401 rule and the request-count panels count `uri=~"/api.*\|UNKNOWN"`                |
 
 How the third one was found: about 1 request per second with a wrong token through CloudFront, then in Grafana
 Explore:
