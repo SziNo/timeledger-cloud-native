@@ -13,4 +13,4 @@ resources:
 images:
   - name: api
     newName: ghcr.io/szino/timeledger-cloud-native/api
-    newTag: 13143128e72ceea3b0fdb489f5ea2c78002cbb16
+    newTag: 17645c8566e26a8845af6b434888d6f67a573ad3
