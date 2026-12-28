@@ -90,7 +90,8 @@ docs/                         the architecture, the notes, the check questions, 
 - Terraform 1.16, AWS CLI v2, kubectl 1.37, Helm 3, the GitHub CLI, jq, curl, openssl, git; Docker only for the app's
   tests.
 - **Cost** while it runs: **about 0.41 USD per hour** (`./scripts/cost-estimate.sh --app-nodes 1`), about 10 USD for
-  a day forgotten. Always finish with step 9.
+  a day forgotten. The live test's bill: **1.33 USD** for 2.2 hours with a load test (0.40 an hour, plus 0.44 once for
+  the images through the NAT). Always finish with step 9.
 
 ### 1. Log in, your copy, your values
 

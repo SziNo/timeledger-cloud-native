@@ -3155,7 +3155,7 @@ table above).
 | 20  | the cost guardian's AI summary            | both e-mails arrived; the summary reads the numbers right                                                                                                                                |
 | 21  | the internal NLB, CloudFront's VPC origin | the NLB's scheme is `internal`; CloudFront reaches it through a VPC origin                                                                                                               |
 | 22  | the teardown                              | 21 min 27 s; then the cost guardian destroyed; a read-only check of every kind of resource found nothing left                                                                            |
-| 23  | the bill                                  | the next day                                                                                                                                                                             |
+| 23  | the bill                                  | 1.33 USD (below)                                                                                                                                                                         |
 
 ### The load test (points 14 and 15)
 
@@ -3206,7 +3206,31 @@ first use wins: the Job then gets `invalid_grant`.
 - **Grafana's password** is a Terraform output (`terraform -chdir=terraform/platform output -raw
 grafana_admin_password`); looking up the chart's Secret by label found nothing.
 - **The cost guardian's summary** gave a generic tip (use Spot), though Karpenter already runs on spot, and its
-  numbers are the whole shared account's, not this project's: a Bedrock line came from someone else.
+  numbers are the whole region's, not this project's: its 0.18 USD Bedrock line was from 2026-12-20 and 2026-12-23
+  (Cost Explorer by day), before this project's test, which used 0.00005 USD of Amazon Nova.
+
+### The bill (point 23)
+
+Cost Explorer on 2026-12-28, eu-west-1 and global (CloudFront), by day: the day before was 0, so the whole day is
+this test. The cluster lived 2.2 hours (the EKS line), from about 09:05 to 11:30 UTC.
+
+| Usage type                                       | USD      | What                                                                                   |
+| ------------------------------------------------ | -------- | -------------------------------------------------------------------------------------- |
+| NatGateway-Bytes                                 | 0.44     | 9.2 GB through the NAT: the images, pulled by every node (the load test's two as well) |
+| AmazonEKS-Hours:perCluster                       | 0.22     | the control plane, 2.2 hours                                                           |
+| BoxUsage:t3.medium                               | 0.19     | the two system nodes                                                                   |
+| NatGateway-Hours                                 | 0.14     | 3 hours: the NAT is made before the cluster and deleted after it                       |
+| SpotUsage:t8i.medium                             | 0.11     | Karpenter's nodes, the load test's included                                            |
+| DataTransfer-Regional-Bytes                      | 0.09     | between the zones: mostly the load test (k6 to pods in the other zone), RDS, metrics   |
+| LoadBalancerUsage                                | 0.05     | the internal NLB                                                                       |
+| EBS gp3, RDS (instance and storage), public IPv4 | 0.07     | RDS: 3 cents                                                                           |
+| the rest                                         | 0.01     | Secrets Manager, S3, Amazon Nova (0.00005), SNS, Lambda; CloudFront and Cognito: 0     |
+| **total**                                        | **1.33** | each line rounded on its own: they add up to 1.32                                      |
+
+Against the estimate (`cost-estimate.sh --app-nodes 1`: 0.41 USD an hour, plus 4-9 GB of images once): without the
+images 0.89 USD for 2.2 hours, **0.40 an hour**. The images were 9.2 GB, the top of the range, because the load test
+started two more nodes. Not in the estimate, as it says: the traffic between the zones (9 cents). Cognito Essentials
+and CloudFront cost nothing at this size (their free tiers).
 
 ### What goes back into the template
 
