@@ -15,6 +15,18 @@ experiment: [docs/app-history.md](docs/app-history.md)); this repository puts it
 > caused on purpose, a deploy and a rollback, and back to an empty account. The three bugs the live test found are
 > fixed (the notes, "Phase H").
 
+> **Frozen (2026-12-31):** this project is finished as it was tested live on 2026-12-27, on
+> [eks-platform-template](https://github.com/SziNo/eks-platform-template) as it was then. The template has been
+> improved since (a retry on outside outages, a pod-based smoke test of an internal Gateway, `ui.sh urls`, the
+> leftover check of caches and CloudFront, and more: its `docs/notes.md`); those changes are **not merged here**, on
+> purpose: a merge without a new live test would claim more than was checked. To bring it up to date: add the
+> template as `upstream`, `git log --oneline HEAD..upstream/main` shows what is new, merge it in a pull request, then
+> build and test it live again with the walkthrough below.
+
+The deploy bot (the GitHub App that writes a new image tag into git for Argo CD) is explained, with this project as
+one of the examples, in the template's guide
+[docs/guides/ci-cd/05-the-deploy-bot.md](https://github.com/SziNo/eks-platform-template/blob/main/docs/guides/ci-cd/05-the-deploy-bot.md).
+
 | Part          | Stack                                                                                                                           |
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------- |
 | Backend       | Java 25, Spring Boot 4.2, Flyway: the API and the one-off commands, one image ([README](apps/api/README.md))                    |

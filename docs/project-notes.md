@@ -3382,3 +3382,10 @@ info "e-mail:   $email"
 info "password: $password"
 info "(printed only here, saved nowhere; the next build makes a new user pool, so run this again then)"
 ```
+
+## Frozen (2026-12-31)
+
+The project is finished as it was tested live. The template kept improving after it (with Dishpatch, the AIOps
+platform's project: outside outages, an internal Gateway's smoke test, `ui.sh urls`, the deploy bot's guide, and
+more); those changes are not merged here, because a merge is only honest with a new live test after it. The README's
+"Frozen" note says so and how to bring it up to date. Nothing else changed.
