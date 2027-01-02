@@ -15,13 +15,18 @@ experiment: [docs/app-history.md](docs/app-history.md)); this repository puts it
 > caused on purpose, a deploy and a rollback, and back to an empty account. The three bugs the live test found are
 > fixed (the notes, "Phase H").
 
-> **Frozen (2026-12-31):** this project is finished as it was tested live on 2026-12-27, on
-> [eks-platform-template](https://github.com/SziNo/eks-platform-template) as it was then. The template has been
-> improved since (a retry on outside outages, a pod-based smoke test of an internal Gateway, `ui.sh urls`, the
-> leftover check of caches and CloudFront, and more: its `docs/notes.md`); those changes are **not merged here**, on
-> purpose: a merge without a new live test would claim more than was checked. To bring it up to date: add the
-> template as `upstream`, `git log --oneline HEAD..upstream/main` shows what is new, merge it in a pull request, then
-> build and test it live again with the walkthrough below.
+> **Two versions, until the next live test (2027-01-02):**
+>
+> | Version                                                                                                     | State                                  | What it is                                                                                                                |
+> | ----------------------------------------------------------------------------------------------------------- | -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+> | [`0d2bb26`](https://github.com/SziNo/timeledger-cloud-native/tree/0d2bb26ffff973620ee8d1a4440a3fd735fcf9b7) | **tested live (2026-12-27), it works** | built, used and torn down on AWS with the walkthrough below (after it only documents and `first-admin.sh` were added)     |
+> | `main`                                                                                                      | **updated, not yet tested live**       | the same application on the platform of [eks-platform-template](https://github.com/SziNo/eks-platform-template) `844c1a9` |
+>
+> `main` adds: a retry on outside outages, the order of the platform's charts, a smoke test that reaches an internal
+> Gateway, a teardown that removes what EKS leaves behind, `leftovers.sh`, `ui.sh`, Argo CD's own alerts. It was checked
+> offline and by the CI only. To build the tested version instead: `git switch -c tested 0d2bb26` before step 1. To take
+> the update back on `main`: [docs/project-notes.md](docs/project-notes.md), "Brought up to the template", which also
+> says what the next live test must show.
 
 The deploy bot (the GitHub App that writes a new image tag into git for Argo CD) is explained, with this project as
 one of the examples, in the template's guide
@@ -85,7 +90,7 @@ k8s/apps/timeledger/          what Argo CD deploys: the API, the HPA, the PDB, t
                               the ExternalSecrets, the PodMonitor, the alert rules, the dashboard
 k8s/jobs/                     create-tenant, add-member: one-off Jobs, applied by hand (scripts/first-admin.sh)
 scripts/                      apply-all, teardown, cost-estimate, cost-guardian, github-setup, github-ci-secrets,
-                              first-admin
+                              first-admin, smoke-test, ui, leftovers
 docs/                         the architecture, the notes, the check questions, the app's history
 ```
 
@@ -167,7 +172,8 @@ kubectl -n timeledger get externalsecrets,jobs,pods -o wide
 
 Expected: the three ExternalSecrets `SecretSynced`, the `bootstrap` and `migrate` Jobs `Complete`, 2 `api` pods on
 two different nodes, `1/1`. **If an ExternalSecret says `SecretSyncedError`** (its secret got a value only after a
-failed apply), External Secrets waits longer after every failure; ask it now, then Argo CD's next retry passes:
+failed apply), External Secrets waits longer after every failure. `apply-all.sh` asks every ExternalSecret to read
+again after the app root; if one still waits, ask it by hand, then Argo CD's next retry passes:
 
 ```bash
 for es in $(kubectl -n timeledger get externalsecret -o name); do
@@ -200,7 +206,8 @@ The full list, with what each point showed: the notes, "Phase H, the checklist, 
 | the API's spread        | `kubectl -n timeledger get pods -o wide`                                                                                | two pods, two nodes                                              |
 | the tenant in the token | decode your access token locally (the browser's network tab, `oauth2/token`)                                            | `tenant_id`, `email`, `email_verified: true` (a boolean)         |
 
-`URL=$(terraform -chdir=terraform/app output -raw frontend_url)` first. Grafana (user `admin`):
+`URL=$(terraform -chdir=terraform/app output -raw frontend_url)` first. `./scripts/ui.sh urls` lists every address,
+`./scripts/ui.sh grafana` opens Grafana with its password. By hand (user `admin`):
 
 ```bash
 terraform -chdir=terraform/platform output -raw grafana_admin_password; echo
@@ -236,13 +243,14 @@ Each build makes new ones; none is in git or in your files:
 ```bash
 ./scripts/teardown.sh                 # 21m27s in the live test
 ./scripts/cost-guardian.sh destroy
+./scripts/leftovers.sh                # every kind of resource asked directly: none everywhere
 ```
 
 The teardown switches the GitHub CI off, deletes Argo CD's applications first (otherwise they would recreate what is
 deleted next), then the app root (RDS, CloudFront and its VPC origin, Cognito, the secrets), Karpenter's nodes, the
 Gateway, the platform, the infra and the state bucket, and checks what could still cost money. "The tagging API still
-lists N resources" right after it is normal: that list forgets late. Only a describe call per kind of resource says
-what is really left.
+lists N resources" right after it is normal: that list forgets late. `leftovers.sh` asks every
+service about its own resources: it says what is really left.
 
 ## When something goes wrong
 

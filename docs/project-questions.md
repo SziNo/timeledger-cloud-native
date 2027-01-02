@@ -9,13 +9,15 @@ wrong, a line "**The trap**" says what it missed. The notes of each phase are in
 1. [Phase 0: the repository](#1-phase-0-the-repository)
 2. [Phase A: the app in apps/](#2-phase-a-the-app-in-apps)
 3. [Phase B: the settings](#3-phase-b-the-settings)
-
 4. [Phase C1: the database and its secrets](#4-phase-c1-the-database-and-its-secrets)
 5. [Phase C2: sign-in and the frontend](#5-phase-c2-sign-in-and-the-frontend)
 6. [Phase D: the scripts know the app root](#6-phase-d-the-scripts-know-the-app-root)
 7. [Phase E: the manifests](#7-phase-e-the-manifests)
 8. [Phase F: the deploy](#8-phase-f-the-deploy)
 9. [Phase G: observability](#9-phase-g-observability)
+10. [Phase H: the live test](#10-phase-h-the-live-test)
+11. [Phase I: the README, the first admin](#11-phase-i-the-readme-the-first-admin)
+12. [Brought up to the template](#12-brought-up-to-the-template)
 
 ## 1. Phase 0: the repository
 
@@ -524,5 +526,40 @@ and the member exist too. The same fact is the script's guard against a second r
 Here, yes: only an administrator can create accounts (there is no sign-up page), and the administrator types the
 address. The app links an account to a member by a verified e-mail, so the flag must be `true`. In a real service the
 invited person would get Cognito's invitation and prove the address by signing in from it.
+
+</details>
+
+## 12. Brought up to the template
+
+**12.1** The template has new commits. Why does `git merge upstream/main` refuse in this repository, while it works in
+Dishpatch?
+
+<details><summary>Answer</summary>
+
+This repository was made with "Use this template": GitHub copied the files into a new first commit, without the
+template's history, so the two repositories have no commit in common and git has nothing to compare both sides with.
+Dishpatch is a clone of its template with the whole history. Here the new changes come as a patch: the difference
+between the template's last taken commit and its `main`, applied with `git apply -3`.
+
+</details>
+
+**12.2** All checks are green after the update. What does that prove, and what does it not?
+
+<details><summary>Answer</summary>
+
+That the code is valid: the formatting, `terraform validate`, the charts rendered with our values, the scripts linted,
+the app's tests. Not that it builds: the order of the charts, the waits, IAM rights, the Gateway from inside the VPC
+and the teardown only show on a real account. That is why the README says "not yet tested live", and names the
+commit that was tested.
+
+</details>
+
+**12.3** A browser test was green on 31 December and red on 2 January, with the same app code. Where do you look first?
+
+<details><summary>Answer</summary>
+
+At what the test takes from the clock. Here the page shows "this month so far", and the demo data ends on this week's
+Wednesday: on 2 January that was 30 December, so the new month had no entries. Running it again would have failed
+again. A test should choose its own period (here: the last four weeks), not depend on the day it runs.
 
 </details>

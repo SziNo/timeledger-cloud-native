@@ -40,9 +40,9 @@ were wrong.
 
 ## What changed on the way here
 
-Nothing in `apps/`. The app repository made `apps/` self-contained in its last phases (A9 and the PostgreSQL pin): the
-compose file, the app's scripts and every pinned image live under it, and a CI step fails on any path that points
-outside it. So the copy was one command:
+Nothing in `apps/` at the copy (later changes: the last table). The app repository made `apps/` self-contained in its
+last phases (A9 and the PostgreSQL pin): the compose file, the app's scripts and every pinned image live under it, and
+a CI step fails on any path that points outside it. So the copy was one command:
 
 ```bash
 (cd ../timeledger && git archive 0114cbe apps) | tar -x -C .
@@ -53,3 +53,9 @@ outside it. So the copy was one command:
 | Date       | From commit (timeledger) | What                                              |
 | ---------- | ------------------------ | ------------------------------------------------- |
 | 2026-12-24 | `0114cbe`                | the whole app, A0 to A9 (phase A of this project) |
+
+## Changed here
+
+| Date       | File                                | What                                                                                                             |
+| ---------- | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| 2027-01-02 | `apps/frontend/e2e/reports.spec.ts` | the browser test asks for the last four weeks, not "this month", which is empty in the first days of some months |
