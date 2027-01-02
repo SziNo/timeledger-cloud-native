@@ -3452,6 +3452,18 @@ Kept as this project's own in the shared scripts: the app root's checks before t
 internal Gateway, GitOps on), its outputs in the summary, its prices in `cost-estimate.sh`, its required checks in
 `github-setup.sh`, and its resources in the teardown's last report (the Cognito user pool and the Lambda trigger).
 
+### A browser test that failed by the calendar
+
+The update's first CI run failed in `app-e2e`, with nothing to do with the update. The reports test opened the page,
+which shows **this month so far**, and expected time in it. The demo data ends on this week's Wednesday, as if it were
+Wednesday evening. On Saturday 2 January 2027 the week's entries were from 28 to 30 December, so January was empty.
+The same happens on 16 other days of 2027, always in the first days of a month that starts after a
+Wednesday or on a weekend.
+
+The fix is in the test, not in the app: an empty report at the start of a month is right. The test now asks for the
+last four weeks. The app's own repository has the same test and needs the same change; the tested version (`0d2bb26`)
+still has the old test, so its CI can be red on such a day.
+
 ### What the next live test must show
 
 1. `apply-all.sh` from an empty account, with no step by hand between the roots.

@@ -553,3 +553,13 @@ and the teardown only show on a real account. That is why the README says "not y
 commit that was tested.
 
 </details>
+
+**12.3** A browser test was green on 31 December and red on 2 January, with the same app code. Where do you look first?
+
+<details><summary>Answer</summary>
+
+At what the test takes from the clock. Here the page shows "this month so far", and the demo data ends on this week's
+Wednesday: on 2 January that was 30 December, so the new month had no entries. Running it again would have failed
+again. A test should choose its own period (here: the last four weeks), not depend on the day it runs.
+
+</details>
