@@ -8,6 +8,11 @@
 # The database (terraform/app/, if its tfvars exist): AWS list prices, not yet measured on a bill.
 # Cognito (Essentials), CloudFront, the Lambda trigger, S3: within their free tiers at lab traffic, so 0 (notes, C2).
 # Not counted: your apps' traffic, data to the internet, CloudWatch logs (the control plane logs fit in the free tier).
+# A load test adds traffic between the zones (DataTransfer-Regional-Bytes): 0.09 USD in the third project's live test.
+#
+# Checked against the third project's bill (Cost Explorer, 2026-12-27, eu-west-1 + global): 1.33 USD for a cluster
+# that lived 2.2 hours with one app node and a load test: 0.40 an hour without the images (estimate: 0.41), plus
+# 0.44 for 9.2 GB of images through the NAT (the load test's extra nodes pulled them too).
 #
 # Usage:  ./scripts/cost-estimate.sh                  the platform as the tfvars describe it
 #         ./scripts/cost-estimate.sh --app-nodes 2    plus 2 Karpenter nodes for the project's own apps
@@ -39,7 +44,7 @@ PRICE_DB_MICRO_HOUR=0.018   # list price: RDS PostgreSQL db.t4g.micro, Single-AZ
 PRICE_DB_GP3_GB_MONTH=0.127 # list price: RDS gp3 storage (backups up to the database's size are free)
 PRICE_SECRET_MONTH=0.40     # list price: one Secrets Manager secret (4: db-admin, db-owner, db-app, config)
 SECRETS=4
-BUILD_NAT_GB="4-9"          # images pulled through the NAT per build (live test 2: 9.1 GB, with node replacements)
+BUILD_NAT_GB="4-9"          # images through the NAT per build (live test 2: 9.1 GB; the third project: 9.2 GB with a load test)
 
 INFRA_VARS="$TF_DIR/infra/terraform.tfvars"
 PLATFORM_VARS="$TF_DIR/platform/terraform.tfvars"
